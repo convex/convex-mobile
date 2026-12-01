@@ -71,7 +71,7 @@ library.
 ### Step by Step
 
 1. Ensure you have build tools available on your OS (XCode on Mac, `build-essential` on Linux)
-2. Clone https://github.com/get-convex/convex-mobile
+2. Clone <https://github.com/get-convex/convex-mobile>
 3. Install Android Studio
 4. Use the SDK Manager to install NDK version 27.3.13750724
     1. Open android studio. Press shift-shift and search sdk manager
@@ -95,7 +95,16 @@ library.
 6. Run `rustup target add armv7-linux-androideabi aarch64-linux-android x86_64-linux-android`
 7. Open `convex-mobile/android` in Android Studio (wait for it to sync)
 8. Double press Ctrl and type `./gradlew build`
-9. Set up GPG key/passphrase https://central.sonatype.org/publish/requirements/gpg/
-10. Make sure to follow through the instructions, including adding to ~/.gradle/gradle.properties and `gpg --keyserver pgp.mit.edu --send-keys {key}`
-11. Set credentials in gradle.properties https://central.sonatype.org/publish/publish-gradle/#credentials
-12. You can generate a local Maven installable package by running `./gradlew publishToMavenLocal`
+9. You can generate a local Maven installable package by running `./gradlew publishToMavenLocal`
+
+#### Building from the command line
+
+Android Studio writes the SDK location to `local.properties` for you. To build without it (or from
+a fresh clone), set these in your shell profile instead:
+
+```sh
+export ANDROID_HOME="$HOME/Library/Android/sdk"   # your Android SDK location
+export RUST_ANDROID_GRADLE_PYTHON_COMMAND=python3   # the Rust build's default, `python`, may not exist
+```
+
+The same settings can go in `android/local.properties` as `sdk.dir` and `rust.pythonCommand`.

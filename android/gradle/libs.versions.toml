@@ -8,7 +8,7 @@ espressoCore = "3.6.1"
 appcompat = "1.7.0"
 kotlinxCoroutinesTest = "1.9.0-RC"
 material = "1.12.0"
-rustAndroid = "0.9.4"
+rustAndroid = "0.9.6"
 kotlinxSerializationJson = "1.6.3"
 striktCore = "0.34.0"
 
