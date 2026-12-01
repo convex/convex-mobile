@@ -8,8 +8,11 @@
 package dev.convex.android
 
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -20,6 +23,7 @@ import kotlinx.serialization.UseSerializers
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -111,42 +115,38 @@ class ConvexClientInstrumentationTest {
         val clientB = ConvexClient(DEPLOYMENT_URL)
 
         val receivedA = mutableListOf<List<Message>>()
+        val subscribed = CompletableDeferred<Unit>()
 
-
+        // Convex only guarantees each update is newer than the last, so
+        // intermediate states may be skipped. Collect until all three arrive.
         val receiveJob = launch {
-            clientA.subscribe<List<Message>>("messages:list").take(4).collect { messages ->
-                receivedA.add(messages.getOrThrow())
-            }
+            clientA.subscribe<List<Message>>("messages:list")
+                .map { it.getOrThrow() }
+                .onEach { messages ->
+                    receivedA.add(messages)
+                    subscribed.complete(Unit)
+                }
+                .first { it.size == 3 }
         }
 
-        launch {
-            for (i in 1..3) {
-                clientB.mutation<Unit?>(
-                    "messages:send",
-                    mapOf("author" to "Client B", "body" to "Message #$i")
-                )
-            }
+        // Don't send until the initial result has arrived.
+        subscribed.await()
+
+        for (i in 1..3) {
+            clientB.mutation<Unit?>(
+                "messages:send",
+                mapOf("author" to "Client B", "body" to "Message #$i")
+            )
         }
 
         receiveJob.join()
 
-        assertEquals(4, receivedA.size)
-        assertEquals(listOf<Message>(), receivedA[0])
-        assertEquals(listOf(Message(author = "Client B", body = "Message #1")), receivedA[1])
-        assertEquals(
-            listOf(
-                Message(author = "Client B", body = "Message #1"),
-                Message(author = "Client B", body = "Message #2")
-            ), receivedA[2]
-        )
-        assertEquals(
-            listOf(
-                Message(author = "Client B", body = "Message #1"),
-                Message(author = "Client B", body = "Message #2"),
-                Message(author = "Client B", body = "Message #3")
-            ), receivedA[3]
-        )
-
+        val all = (1..3).map { Message(author = "Client B", body = "Message #$it") }
+        assertEquals(listOf<Message>(), receivedA.first())
+        assertEquals(all, receivedA.last())
+        // Every observed state is a strictly growing prefix of the final list.
+        receivedA.zipWithNext().forEach { (a, b) -> assertTrue(b.size > a.size) }
+        receivedA.forEach { assertEquals(all.take(it.size), it) }
     }
 
     @Test
