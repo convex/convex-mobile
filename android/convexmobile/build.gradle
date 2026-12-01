@@ -161,6 +161,15 @@ signing {
     sign publishing.publications
 }
 
+// Only sign for the real release bundle (the zipRepo publish). Local builds and
+// publishToMavenLocal stay unsigned, so contributors don't need a GPG key.
+tasks.withType(Sign).configureEach {
+    onlyIf {
+        // Match by name: this task's reported path isn't reliably under :convexmobile.
+        gradle.taskGraph.allTasks.any { it.name == 'publishReleasePublicationToZipRepoRepository' }
+    }
+}
+
 dependencies {
     implementation libs.androidx.core.ktx
     implementation libs.androidx.appcompat
