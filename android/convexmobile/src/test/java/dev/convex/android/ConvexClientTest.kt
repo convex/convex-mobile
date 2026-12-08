@@ -241,6 +241,21 @@ class ConvexClientTest {
 
 
     @Test
+    fun `subscribe Flow says when a result is taken away`() = runTest {
+        val observed = mutableListOf<Throwable?>()
+
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            client.subscribe<Foo>(QUERY_NAME, QUERY_ARGS).collect { result ->
+                observed.add(result.exceptionOrNull())
+            }
+        }
+        ffiClient.sendSubscriptionError(QUERY_NAME, QUERY_ARGS, "an error broke out")
+        ffiClient.sendSubscriptionLoading(QUERY_NAME, QUERY_ARGS)
+
+        expectThat(observed.last()).isA<QueryLoading>()
+    }
+
+    @Test
     fun `subscribe Flow can receive ConvexError`() = runTest {
         var observedError: Throwable? = null
 

@@ -138,6 +138,9 @@ open class ConvexClient(
      * If there is an error generating [T], the [Result] will contain either a [ConvexError] (for
      * application specific errors) or a [ServerError].
      *
+     * A [Result] failing with [QueryLoading] means the query lost the result emitted before, so
+     * stop showing it, e.g. cached results removed at sign-out.
+     *
      * The upstream Convex subscription will be canceled if whatever is subscribed to the [Flow]
      * stops listening.
      *
@@ -172,6 +175,10 @@ open class ConvexClient(
                         Log.e("QuerySubscriber.onUpdate", message, e)
                         cancel(message, e)
                     }
+                }
+
+                override fun onLoading() {
+                    trySend(Result.failure(QueryLoading()))
                 }
 
                 override fun onError(message: String, value: String?) {

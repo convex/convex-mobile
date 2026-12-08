@@ -48,3 +48,8 @@ fun ClientException.toError() = when (this) {
     is ClientException.InternalException -> InternalError.from(this)
     is ClientException.ServerException -> ServerError.from(this)
 }
+/**
+ * Emitted by a subscription when its query goes back to loading, so the result emitted before must
+ * no longer be shown, e.g. cached results removed at sign-out. A later result or error follows.
+ */
+class QueryLoading : Exception("The query is loading")

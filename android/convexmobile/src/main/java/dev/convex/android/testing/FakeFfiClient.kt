@@ -73,6 +73,12 @@ class FakeFfiClient : MobileConvexClientInterface {
             args.mapValues { it.value.toJsonElement().toString() })]!!.onUpdate(data, null)
     }
 
+    fun sendSubscriptionLoading(name: String, args: Map<String, Any?>) {
+        subscriptions[CallKey(
+            name,
+            args.mapValues { it.value.toJsonElement().toString() })]!!.onLoading()
+    }
+
     fun sendSubscriptionError(
         name: String,
         args: Map<String, Any?>,

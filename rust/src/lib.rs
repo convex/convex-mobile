@@ -8,7 +8,8 @@ use std::{
 use async_once_cell::OnceCell;
 use convex::{
     AuthTokenFetcher, AuthenticationToken, ConvexClient, ConvexClientBuilder, FunctionResult,
-    OptimisticLocalStore, OptimisticQuery, SqliteQueryCacheStorage, Value, WebSocketState,
+    OptimisticLocalStore, OptimisticQuery, QueryState, SqliteQueryCacheStorage, Value,
+    WebSocketState,
     DEFAULT_QUERY_CACHE_MAX_BYTES,
 };
 use futures::{
@@ -51,6 +52,43 @@ pub trait QuerySubscriber: Send + Sync {
     fn on_update(&self, value: String, cached_server_ts: Option<u64>) -> ();
 
     fn on_error(&self, message: String, value: Option<String>) -> ();
+
+    /// The query lost the result passed to the last call, so the app must stop
+    /// showing it, e.g. cached results removed at sign-out, or an optimistic
+    /// update setting the query to loading. Not called before the first
+    /// result.
+    fn on_loading(&self) -> ();
+}
+
+/// Passes `state` to `subscriber`. `has_result` records whether the subscriber
+/// is holding a result or error that a later loading state takes away.
+fn notify_subscriber(
+    subscriber: &dyn QuerySubscriber,
+    state: QueryState,
+    cached_server_ts: Option<u64>,
+    has_result: &mut bool,
+) {
+    let result = match state {
+        QueryState::Loading => {
+            if std::mem::take(has_result) {
+                subscriber.on_loading();
+            }
+            return;
+        },
+        QueryState::Result(result) => result,
+    };
+    *has_result = true;
+    match result {
+        FunctionResult::Value(value) => subscriber.on_update(
+            serde_json::to_string(&serde_json::Value::from(value)).unwrap(),
+            cached_server_ts,
+        ),
+        FunctionResult::ErrorMessage(message) => subscriber.on_error(message, None),
+        FunctionResult::ConvexError(error) => subscriber.on_error(
+            error.message,
+            Some(serde_json::ser::to_string(&serde_json::Value::from(error.data)).unwrap()),
+        ),
+    }
 }
 
 pub trait WebSocketStateSubscriber: Send + Sync {
@@ -360,36 +398,28 @@ impl MobileConvexClient {
     ) -> anyhow::Result<Arc<SubscriptionHandle>> {
         let mut client = self.connected_client().await?;
         debug!("New subscription to {}", name);
-        let mut subscription = client
+        let mut states = client
             .subscribe(name.as_str(), parse_json_args(args))
-            .await?;
+            .await?
+            .states();
         let (cancel_sender, cancel_receiver) = oneshot::channel::<()>();
         self.rt.spawn(async move {
             let cancel_fut = cancel_receiver.fuse();
             pin_mut!(cancel_fut);
+            let mut has_result = false;
             loop {
                 select_biased! {
-                    new_val = subscription.next().fuse() => {
-                        match new_val {
-                            Some(FunctionResult::Value(value)) => {
-                                subscriber.on_update(serde_json::to_string(
-                                    &serde_json::Value::from(value)
-                                ).unwrap(), subscription.cached_server_ts())
-                            },
-                            Some(FunctionResult::ErrorMessage(message)) => {
-                                subscriber.on_error(message, None)
-                            },
-                            Some(FunctionResult::ConvexError(error)) => subscriber.on_error(
-                                error.message,
-                                Some(serde_json::ser::to_string(
-                                    &serde_json::Value::from(error.data)
-                                ).unwrap())
-                            ),
-                            None => {
-                                debug!("Client dropped prematurely");
-                                break
-                            }
-                        }
+                    state = states.next().fuse() => {
+                        let Some(state) = state else {
+                            debug!("Client dropped prematurely");
+                            break
+                        };
+                        notify_subscriber(
+                            subscriber.as_ref(),
+                            state,
+                            states.cached_server_ts(),
+                            &mut has_result,
+                        );
                     },
                     _ = cancel_fut => {
                         break
@@ -606,7 +636,9 @@ mod tests {
         sync::Arc,
     };
 
-    use convex::{base_client::BaseConvexClient, FunctionResult, Value, WebSocketState};
+    use convex::{
+        base_client::BaseConvexClient, FunctionResult, QueryState, Value, WebSocketState,
+    };
     use maplit::btreemap;
     use tokio::sync::mpsc;
 
@@ -806,5 +838,38 @@ mod tests {
             Box::new(move |store| apply_optimistic_update(update.as_ref(), store)),
         )?;
         Ok(())
+    }
+
+    #[derive(Default)]
+    struct Calls(parking_lot::Mutex<Vec<String>>);
+
+    impl crate::QuerySubscriber for Calls {
+        fn on_update(&self, value: String, cached_server_ts: Option<u64>) {
+            self.0.lock().push(format!("{value} {cached_server_ts:?}"));
+        }
+
+        fn on_error(&self, message: String, _value: Option<String>) {
+            self.0.lock().push(message);
+        }
+
+        fn on_loading(&self) {
+            self.0.lock().push("loading".into());
+        }
+    }
+
+    #[test]
+    fn test_subscriber_is_told_when_a_result_is_taken_away() {
+        let calls = Calls::default();
+        let mut has_result = false;
+        let cached = || QueryState::Result(FunctionResult::Value("secret".into()));
+        for (state, cached_server_ts) in [
+            // Not reported: there's no result to take away yet.
+            (QueryState::Loading, None),
+            (cached(), Some(7)),
+            (QueryState::Loading, None),
+        ] {
+            crate::notify_subscriber(&calls, state, cached_server_ts, &mut has_result);
+        }
+        assert_eq!(*calls.0.lock(), ["\"secret\" Some(7)", "loading"]);
     }
 }
