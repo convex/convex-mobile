@@ -1,5 +1,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
+    panic::{catch_unwind, AssertUnwindSafe},
+    ptr::NonNull,
     sync::Arc,
 };
 
@@ -82,8 +84,19 @@ pub struct MobileOptimisticQuery {
 ///
 /// The store is only usable while [MobileOptimisticUpdate::apply] runs.
 pub struct MobileOptimisticLocalStore {
-    store: Mutex<Option<OptimisticLocalStore>>,
+    /// `None` once the update has returned.
+    store: Mutex<Option<LentStore>>,
 }
+
+/// A pointer to the [OptimisticLocalStore] that convex lends to one run of an
+/// update. UniFFI objects can't have lifetimes, so the borrow is tracked by
+/// [apply_optimistic_update] instead, which clears the pointer before it
+/// returns.
+struct LentStore(NonNull<OptimisticLocalStore<'static>>);
+
+// SAFETY: the pointer is only dereferenced while holding
+// `MobileOptimisticLocalStore::store`'s lock, so by one thread at a time.
+unsafe impl Send for LentStore {}
 
 impl MobileOptimisticLocalStore {
     /// Read the result of a query as JSON, or [None] if it's not loaded.
@@ -94,7 +107,8 @@ impl MobileOptimisticLocalStore {
     ) -> Result<Option<String>, ClientError> {
         self.with_store(|store| {
             store
-                .get_query(name.parse()?, try_parse_json_args(args)?)
+                .get_query(&name.parse()?, &try_parse_json_args(args)?)
+                .cloned()
                 .map(value_to_json)
                 .transpose()
         })
@@ -104,15 +118,14 @@ impl MobileOptimisticLocalStore {
     pub fn get_all_queries(&self, name: String) -> Result<Vec<MobileOptimisticQuery>, ClientError> {
         self.with_store(|store| {
             store
-                .get_all_queries(name.parse()?)
-                .into_iter()
+                .get_all_queries(&name.parse()?)
                 .map(|OptimisticQuery { args, value }| {
                     Ok(MobileOptimisticQuery {
                         args: args
-                            .into_iter()
-                            .map(|(k, v)| Ok((k, value_to_json(v)?)))
+                            .iter()
+                            .map(|(k, v)| Ok((k.clone(), value_to_json(v.clone())?)))
                             .collect::<anyhow::Result<_>>()?,
-                        value: value.map(value_to_json).transpose()?,
+                        value: value.cloned().map(value_to_json).transpose()?,
                     })
                 })
                 .collect()
@@ -128,52 +141,44 @@ impl MobileOptimisticLocalStore {
     ) -> Result<(), ClientError> {
         self.with_store(|store| {
             let value = value.map(|v| json_to_value(&v)).transpose()?;
-            store.set_query(name.parse()?, try_parse_json_args(args)?, value);
+            store.set_query(&name.parse()?, &try_parse_json_args(args)?, value);
             Ok(())
         })
     }
 
     fn with_store<T>(
         &self,
-        f: impl FnOnce(&mut OptimisticLocalStore) -> anyhow::Result<T>,
+        f: impl FnOnce(&mut OptimisticLocalStore<'static>) -> anyhow::Result<T>,
     ) -> Result<T, ClientError> {
-        let mut store = self.store.lock();
-        let store = store.as_mut().ok_or_else(|| ClientError::InternalError {
+        let mut lent = self.store.lock();
+        let lent = lent.as_mut().ok_or_else(|| ClientError::InternalError {
             msg: "OptimisticLocalStore used after its optimistic update returned".into(),
         })?;
-        Ok(f(store)?)
+        // SAFETY: the pointer is cleared, under this lock, before the borrow
+        // it came from ends.
+        Ok(f(unsafe { lent.0.as_mut() })?)
     }
 }
 
 /// Runs `optimistic_update` against `store`, lending the store to the foreign
 /// client for the duration of the call.
+///
+/// A panic, which is how UniFFI reports an unexpected foreign exception, is
+/// returned as an error. Convex doesn't catch panics, so one would otherwise
+/// stop the client's worker task.
 fn apply_optimistic_update(
     optimistic_update: &dyn MobileOptimisticUpdate,
-    store: &mut OptimisticLocalStore,
+    store: &mut OptimisticLocalStore<'_>,
 ) -> anyhow::Result<()> {
     let lent = Arc::new(MobileOptimisticLocalStore {
-        store: Mutex::new(Some(std::mem::take(store))),
+        store: Mutex::new(Some(LentStore(NonNull::from(store).cast()))),
     });
-    // The store must come back even if `apply` panics (UniFFI turns unexpected
-    // foreign exceptions into panics), so convex can undo the update's writes.
-    let _return_store = ReturnLentStore {
-        target: store,
-        lent: lent.clone(),
-    };
-    optimistic_update.apply(lent)?;
-    Ok(())
-}
-
-struct ReturnLentStore<'a> {
-    target: &'a mut OptimisticLocalStore,
-    lent: Arc<MobileOptimisticLocalStore>,
-}
-
-impl Drop for ReturnLentStore<'_> {
-    fn drop(&mut self) {
-        if let Some(store) = self.lent.store.lock().take() {
-            *self.target = store;
-        }
+    let result = catch_unwind(AssertUnwindSafe(|| optimistic_update.apply(lent.clone())));
+    // Waits for any call still using the store on another thread.
+    lent.store.lock().take();
+    match result {
+        Ok(result) => Ok(result?),
+        Err(_) => Err(anyhow::anyhow!("The optimistic update threw an exception")),
     }
 }
 
@@ -596,9 +601,12 @@ uniffi::include_scaffolding!("convex-mobile");
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashMap, sync::Arc};
+    use std::{
+        collections::{BTreeMap, HashMap},
+        sync::Arc,
+    };
 
-    use convex::{OptimisticLocalStore, Value, WebSocketState};
+    use convex::{base_client::BaseConvexClient, FunctionResult, Value, WebSocketState};
     use maplit::btreemap;
     use tokio::sync::mpsc;
 
@@ -737,18 +745,21 @@ mod tests {
         let update = AppendMessage {
             leaked_store: parking_lot::Mutex::new(None),
         };
-        let mut store = OptimisticLocalStore::default();
-        apply_optimistic_update(&update, &mut store).unwrap();
-        apply_optimistic_update(&update, &mut store).unwrap();
-
-        let all = store.get_all_queries("messages:list".parse().unwrap());
-        assert_eq!(all.len(), 1);
+        let update = Arc::new(update);
+        let mut client = BaseConvexClient::new();
+        let subscriber_id = client.subscribe(
+            "messages:list".parse().unwrap(),
+            btreemap! { "channel".into() => Value::String("a".into()) },
+        );
+        for _ in 0..2 {
+            run_update(&mut client, update.clone()).unwrap();
+        }
         assert_eq!(
-            all[0].value,
-            Some(Value::Array(vec![
+            client.latest_results().get(&subscriber_id),
+            Some(&FunctionResult::Value(Value::Array(vec![
                 Value::String("hi".into()),
                 Value::String("hi".into())
-            ]))
+            ])))
         );
 
         // The store can't be used once the update has returned.
@@ -775,21 +786,25 @@ mod tests {
     }
 
     #[test]
-    fn test_store_is_returned_when_update_fails() {
+    fn test_failed_update_leaves_no_writes() {
         for panic in [false, true] {
-            let mut store = OptimisticLocalStore::default();
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                apply_optimistic_update(&SetThenFail { panic }, &mut store)
-            }));
-            match result {
-                Ok(result) => assert!(!panic && result.is_err()),
-                Err(_) => assert!(panic),
-            }
-            // The store came back with the update's write, so convex can undo it.
-            assert_eq!(
-                store.get_all_queries("messages:list".parse().unwrap()).len(),
-                1
-            );
+            let mut client = BaseConvexClient::new();
+            let subscriber_id =
+                client.subscribe("messages:list".parse().unwrap(), BTreeMap::new());
+            assert!(run_update(&mut client, Arc::new(SetThenFail { panic })).is_err());
+            assert_eq!(client.latest_results().get(&subscriber_id), None);
         }
+    }
+
+    fn run_update(
+        client: &mut BaseConvexClient,
+        update: Arc<dyn MobileOptimisticUpdate>,
+    ) -> anyhow::Result<()> {
+        client.mutation_with_optimistic_update(
+            "messages:send".parse().unwrap(),
+            BTreeMap::new(),
+            Box::new(move |store| apply_optimistic_update(update.as_ref(), store)),
+        )?;
+        Ok(())
     }
 }
