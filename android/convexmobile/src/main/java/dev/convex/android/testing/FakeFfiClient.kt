@@ -11,10 +11,11 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 
 class FakeFfiClient : MobileConvexClientInterface {
-    val subscriptions = mutableMapOf<CallKey, QuerySubscriber>()
+    val subscriptions = mutableMapOf<CallKey, MutableList<QuerySubscriber>>()
     val actions = mutableMapOf<String, Map<String, String>>()
     val mutations = mutableMapOf<String, Map<String, String>>()
     var receivedAuthProvider: AuthTokenProvider? = null
+    var nextSetAuthCallbackError: Exception? = null
 
     override suspend fun action(name: String, args: Map<String, String>): String {
         actions[name] = args
@@ -50,6 +51,10 @@ class FakeFfiClient : MobileConvexClientInterface {
     }
 
     override suspend fun setAuthCallback(provider: AuthTokenProvider?) {
+        nextSetAuthCallbackError?.let { error ->
+            nextSetAuthCallbackError = null
+            throw error
+        }
         receivedAuthProvider = provider
     }
 
@@ -59,24 +64,28 @@ class FakeFfiClient : MobileConvexClientInterface {
         subscriber: QuerySubscriber
     ): SubscriptionHandle {
         val subscriptionKey = CallKey(name, args)
-        subscriptions[subscriptionKey] = subscriber
+        subscriptions.getOrPut(subscriptionKey, ::mutableListOf).add(subscriber)
         return object : SubscriptionHandle(NoPointer) {
             override fun cancel() {
-                subscriptions.remove(subscriptionKey)
+                val subscribers = subscriptions[subscriptionKey] ?: return
+                subscribers.remove(subscriber)
+                if (subscribers.isEmpty()) {
+                    subscriptions.remove(subscriptionKey)
+                }
             }
         }
     }
 
     fun sendSubscriptionData(name: String, args: Map<String, Any?>, data: String) {
         subscriptions[CallKey(
-            name,
-            args.mapValues { it.value.toJsonElement().toString() })]!!.onUpdate(data, null)
+            name, args.mapValues { it.value.toJsonElement().toString() })]
+            .orEmpty().toList().forEach { it.onUpdate(data, null) }
     }
 
     fun sendSubscriptionLoading(name: String, args: Map<String, Any?>) {
         subscriptions[CallKey(
-            name,
-            args.mapValues { it.value.toJsonElement().toString() })]!!.onLoading()
+            name, args.mapValues { it.value.toJsonElement().toString() })]
+            .orEmpty().toList().forEach(QuerySubscriber::onLoading)
     }
 
     fun sendSubscriptionError(
@@ -86,11 +95,8 @@ class FakeFfiClient : MobileConvexClientInterface {
         errorData: String? = null
     ) {
         subscriptions[CallKey(
-            name,
-            args.mapValues { it.value.toJsonElement().toString() })]!!.onError(
-            errorMessage,
-            errorData
-        )
+            name, args.mapValues { it.value.toJsonElement().toString() })]
+            .orEmpty().toList().forEach { it.onError(errorMessage, errorData) }
     }
 
     fun hasSubscriptionFor(name: String, args: Map<String, Any?>) = subscriptions.contains(
@@ -98,6 +104,10 @@ class FakeFfiClient : MobileConvexClientInterface {
             name,
             args.mapValues { it.value.toJsonElement().toString() })
     )
+
+    fun subscriptionCountFor(name: String, args: Map<String, Any?>): Int = subscriptions[
+        CallKey(name, args.mapValues { it.value.toJsonElement().toString() })
+    ]?.size ?: 0
 
     fun subscriptionRequestsFor(name: String): Iterable<CallKey> {
         return subscriptions.keys.filter { key -> key.name == name }

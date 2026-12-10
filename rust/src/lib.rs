@@ -145,7 +145,7 @@ impl MobileOptimisticLocalStore {
     ) -> Result<Option<String>, ClientError> {
         self.with_store(|store| {
             store
-                .get_query(&name.parse()?, &try_parse_json_args(args)?)
+                .get_query(&name.parse()?, &parse_json_args(args)?)
                 .cloned()
                 .map(value_to_json)
                 .transpose()
@@ -179,7 +179,7 @@ impl MobileOptimisticLocalStore {
     ) -> Result<(), ClientError> {
         self.with_store(|store| {
             let value = value.map(|v| json_to_value(&v)).transpose()?;
-            store.set_query(&name.parse()?, &try_parse_json_args(args)?, value);
+            store.set_query(&name.parse()?, &parse_json_args(args)?, value);
             Ok(())
         })
     }
@@ -348,7 +348,7 @@ impl MobileConvexClient {
                             let max_bytes = config
                                 .max_bytes
                                 .map_or(DEFAULT_QUERY_CACHE_MAX_BYTES, |max_bytes| {
-                                    max_bytes as usize
+                                    usize::try_from(max_bytes).unwrap_or(usize::MAX)
                                 });
                             builder = builder.with_query_cache(
                                 Arc::new(open_query_cache(&config.directory)?),
@@ -370,7 +370,7 @@ impl MobileConvexClient {
         args: HashMap<String, String>,
     ) -> Result<String, ClientError> {
         let mut client = self.connected_client().await?;
-        let result = client.query(name.as_str(), parse_json_args(args)).await?;
+        let result = client.query(name.as_str(), parse_json_args(args)?).await?;
         handle_direct_function_result(result)
     }
 
@@ -399,7 +399,7 @@ impl MobileConvexClient {
         let mut client = self.connected_client().await?;
         debug!("New subscription to {}", name);
         let mut states = client
-            .subscribe(name.as_str(), parse_json_args(args))
+            .subscribe(name.as_str(), parse_json_args(args)?)
             .await?
             .states();
         let (cancel_sender, cancel_receiver) = oneshot::channel::<()>();
@@ -450,9 +450,10 @@ impl MobileConvexClient {
     ) -> anyhow::Result<FunctionResult> {
         let mut client = self.connected_client().await?;
 
+        let args = parse_json_args(args)?;
         let result = self
             .rt
-            .spawn(async move { client.mutation(&name, parse_json_args(args)).await })
+            .spawn(async move { client.mutation(&name, args).await })
             .await?;
         result
     }
@@ -467,11 +468,12 @@ impl MobileConvexClient {
     ) -> Result<String, ClientError> {
         debug!("Running mutation with optimistic update: {}", name);
         let mut client = self.connected_client().await?;
+        let args = parse_json_args(args)?;
         let result = self
             .rt
             .spawn(async move {
                 client
-                    .mutation_with_optimistic_update(&name, parse_json_args(args), move |store| {
+                    .mutation_with_optimistic_update(&name, args, move |store| {
                         apply_optimistic_update(optimistic_update.as_ref(), store)
                     })
                     .await
@@ -498,8 +500,9 @@ impl MobileConvexClient {
         args: HashMap<String, String>,
     ) -> anyhow::Result<FunctionResult> {
         let mut client = self.connected_client().await?;
+        let args = parse_json_args(args)?;
         self.rt
-            .spawn(async move { client.action(&name, parse_json_args(args)).await })
+            .spawn(async move { client.action(&name, args).await })
             .await?
     }
 
@@ -583,25 +586,7 @@ fn forward_web_socket_states(
     tx
 }
 
-fn parse_json_args(raw_args: HashMap<String, String>) -> BTreeMap<String, Value> {
-    raw_args
-        .into_iter()
-        .map(|(k, v)| {
-            (
-                k,
-                Value::try_from(
-                    serde_json::from_str::<serde_json::Value>(&v)
-                        .expect("Invalid JSON data from FFI"),
-                )
-                .expect("Invalid Convex data from FFI"),
-            )
-        })
-        .collect()
-}
-
-fn try_parse_json_args(
-    raw_args: HashMap<String, String>,
-) -> anyhow::Result<BTreeMap<String, Value>> {
+fn parse_json_args(raw_args: HashMap<String, String>) -> anyhow::Result<BTreeMap<String, Value>> {
     raw_args
         .into_iter()
         .map(|(k, v)| Ok((k, json_to_value(&v)?)))
@@ -691,7 +676,7 @@ mod tests {
         m.insert(String::from("a"), String::from("false"));
 
         assert_eq!(
-            parse_json_args(m).get(&String::from("a")),
+            parse_json_args(m).unwrap().get(&String::from("a")),
             Some(&Value::Boolean(false))
         )
     }
@@ -702,7 +687,7 @@ mod tests {
         m.insert(String::from("a"), String::from("42"));
         m.insert(String::from("b"), String::from("42.42"));
 
-        let result = parse_json_args(m);
+        let result = parse_json_args(m).unwrap();
         assert_eq!(result.get(&String::from("a")), Some(&Value::Float64(42.0)));
         assert_eq!(result.get(&String::from("b")), Some(&Value::Float64(42.42)))
     }
@@ -713,7 +698,7 @@ mod tests {
         m.insert(String::from("a"), String::from("[1,2,3]"));
         m.insert(String::from("b"), String::from("[\"a\",\"b\",\"c\"]"));
 
-        let result = parse_json_args(m);
+        let result = parse_json_args(m).unwrap();
         assert_eq!(
             result.get(&String::from("a")),
             Some(&Value::Array(vec![
@@ -737,7 +722,7 @@ mod tests {
         let mut m = HashMap::new();
         m.insert(String::from("a"), String::from("{\"a\":1,\"b\":\"foo\"}"));
 
-        let result = parse_json_args(m);
+        let result = parse_json_args(m).unwrap();
         assert_eq!(
             result.get(&String::from("a")),
             Some(&Value::Object(btreemap! {
@@ -745,6 +730,12 @@ mod tests {
                 String::from("b") => Value::String(String::from("foo")),
             }))
         );
+    }
+
+    #[test]
+    fn test_invalid_json_args_return_an_error() {
+        let args = HashMap::from([(String::from("a"), String::from("not json"))]);
+        assert!(parse_json_args(args).is_err());
     }
 
     struct AppendMessage {

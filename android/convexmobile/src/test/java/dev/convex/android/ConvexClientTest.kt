@@ -1,5 +1,6 @@
 package dev.convex.android
 
+import android.content.Context
 import dev.convex.android.testing.CallKey
 import dev.convex.android.testing.FakeFfiClient
 import kotlinx.coroutines.launch
@@ -9,6 +10,8 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.junit.Before
+import org.junit.Assert.assertSame
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import strikt.api.expectThat
 import strikt.assertions.get
@@ -226,6 +229,41 @@ class ConvexClientTest {
     }
 
     @Test
+    fun `identical subscribe Flows have independent lifecycles`() = runTest {
+        val firstResults = mutableListOf<Foo>()
+        val secondResults = mutableListOf<Foo>()
+        val first = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            client.subscribe<Foo>(QUERY_NAME, QUERY_ARGS).collect { result ->
+                result.onSuccess(firstResults::add).getOrThrow()
+            }
+        }
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            client.subscribe<Foo>(QUERY_NAME, QUERY_ARGS).collect { result ->
+                result.onSuccess(secondResults::add).getOrThrow()
+            }
+        }
+        expectThat(ffiClient.subscriptionCountFor(QUERY_NAME, QUERY_ARGS)).isEqualTo(2)
+
+        ffiClient.sendSubscriptionData(
+            QUERY_NAME,
+            QUERY_ARGS,
+            Json.encodeToString(Foo(bar = "first"))
+        )
+        first.cancel()
+        expectThat(ffiClient.subscriptionCountFor(QUERY_NAME, QUERY_ARGS)).isEqualTo(1)
+        ffiClient.sendSubscriptionData(
+            QUERY_NAME,
+            QUERY_ARGS,
+            Json.encodeToString(Foo(bar = "second"))
+        )
+
+        expectThat(firstResults.toList()).isEqualTo(listOf(Foo(bar = "first")))
+        expectThat(secondResults.toList()).isEqualTo(
+            listOf(Foo(bar = "first"), Foo(bar = "second"))
+        )
+    }
+
+    @Test
     fun `subscribe Flow can receive ServerError`() = runTest {
         var observedError: Throwable? = null
 
@@ -336,7 +374,70 @@ class ConvexClientTest {
 
         expectThat(storeError).isA<InternalError>()
     }
+
+    @Test
+    fun `auth callback installation failure returns a failure and ends loading`() = runTest {
+        val authClient = ConvexClientWithAuth(
+            "foo://bar",
+            UnitTestAuthProvider(),
+            coroutineScope = this
+        ) { _, _, _ -> ffiClient }
+        val callbackError = ClientException.InternalException("cache unavailable")
+        ffiClient.nextSetAuthCallbackError = callbackError
+
+        val result = authClient.loginFromCache()
+
+        assertTrue(result.isFailure)
+        assertSame(callbackError, result.exceptionOrNull())
+        assertTrue(ffiClient.receivedAuthProvider == null)
+        assertTrue(authClient.authState.value is AuthState.Unauthenticated)
+    }
+
+    @Test
+    fun `failed cached login restores the installed provider's authenticated state`() = runTest {
+        val authProvider = UnitTestAuthProvider()
+        val authClient = ConvexClientWithAuth(
+            "foo://bar",
+            authProvider,
+            coroutineScope = this
+        ) { _, _, _ -> ffiClient }
+        assertTrue(authClient.loginFromCache().isSuccess)
+        val installedProvider = ffiClient.receivedAuthProvider
+
+        authProvider.fail = true
+        val result = authClient.loginFromCache()
+
+        assertTrue(result.isFailure)
+        assertSame(installedProvider, ffiClient.receivedAuthProvider)
+        expectThat(authClient.authState.value)
+            .isA<AuthState.Authenticated<UnitTestCredentials>>()
+            .get(AuthState.Authenticated<UnitTestCredentials>::userInfo)
+            .isEqualTo(UnitTestCredentials)
+    }
 }
 
 @Serializable
 data class Foo(val bar: String)
+
+private data object UnitTestCredentials
+
+private class UnitTestAuthProvider : AuthProvider<UnitTestCredentials> {
+    var fail = false
+
+    override suspend fun login(
+        context: Context,
+        onIdToken: (String?) -> Unit
+    ): Result<UnitTestCredentials> = loginFromCache(onIdToken)
+
+    override suspend fun loginFromCache(
+        onIdToken: (String?) -> Unit
+    ): Result<UnitTestCredentials> = if (fail) {
+        Result.failure(IllegalStateException("offline"))
+    } else {
+        Result.success(UnitTestCredentials)
+    }
+
+    override suspend fun logout(context: Context): Result<Void?> = Result.success(null)
+
+    override fun extractIdToken(authResult: UnitTestCredentials): String = "token"
+}

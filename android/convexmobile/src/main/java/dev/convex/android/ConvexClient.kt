@@ -3,6 +3,7 @@ package dev.convex.android
 import android.content.Context
 import android.util.Log
 import java.io.File
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -348,6 +349,7 @@ class ConvexClientWithAuth<T>(
 ) : ConvexClient(deploymentUrl, queryCacheDirectory, queryCache, ffiClientFactory) {
     private val _authState = MutableStateFlow<AuthState<T>>(AuthState.Unauthenticated())
     private var authBridge: AuthTokenProviderBridge? = null
+    private var authenticatedState: AuthState.Authenticated<T>? = null
 
     /**
      * A [Flow] of [AuthState] that represents the authentication state of this client instance.
@@ -357,9 +359,10 @@ class ConvexClientWithAuth<T>(
     /**
      * Triggers a UI driven login flow and updates the [authState].
      *
-     * The [authState] is set to [AuthState.AuthLoading] immediately upon calling this method and
-     * will change to either [AuthState.Authenticated] or [AuthState.Unauthenticated] depending on
-     * the result.
+     * The [authState] is set to [AuthState.AuthLoading] immediately upon calling this method. A
+     * successful login publishes [AuthState.Authenticated]. A failed login restores the previous
+     * authenticated state when its provider is still installed, or publishes
+     * [AuthState.Unauthenticated] otherwise.
      */
     suspend fun login(context: Context): Result<T> =
         loginWithStrategy { cb -> authProvider.login(context, cb) }
@@ -369,13 +372,13 @@ class ConvexClientWithAuth<T>(
      * updates the [authState].
      *
      * If no credentials were previously stored, or if there is an error reusing stored credentials,
-     * the resulting [authState] will be [AuthState.Unauthenticated]. If supported by the
-     * [AuthProvider], a call to [login] should store another set of credentials upon successful
-     * authentication.
+     * the resulting [authState] will be [AuthState.Unauthenticated] unless an authenticated provider
+     * was already installed. In that case its previous [AuthState.Authenticated] state is restored
+     * so [authState] continues to describe the connection. If supported by the [AuthProvider], a call
+     * to [login] should store another set of credentials upon successful authentication.
      *
      * The [authState] is set to [AuthState.AuthLoading] immediately upon calling this method and
-     * will change to either [AuthState.Authenticated] or [AuthState.Unauthenticated] depending on
-     * the result.
+     * then changes according to the success or restoration rules above.
      *
      * @throws NotImplementedError if the [AuthProvider] doesn't support [loginFromCache]
      */
@@ -391,8 +394,9 @@ class ConvexClientWithAuth<T>(
     suspend fun logout(context: Context): Result<Void?> {
         val result = authProvider.logout(context)
         if (result.isSuccess) {
-            authBridge = null
             ffiClient.setAuthCallback(null)
+            authBridge = null
+            authenticatedState = null
             _authState.emit(AuthState.Unauthenticated())
         }
         return result
@@ -403,8 +407,20 @@ class ConvexClientWithAuth<T>(
     ): Result<T> {
         _authState.emit(AuthState.AuthLoading())
         val idTokenHandler = onIdTokenHandler()
-        val result = strategy(idTokenHandler)
-        return result.onSuccess { authData ->
+        val result = try {
+            strategy(idTokenHandler)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            _authState.emit(authenticatedState ?: AuthState.Unauthenticated())
+            return Result.failure(error)
+        }
+        if (result.isFailure) {
+            _authState.emit(authenticatedState ?: AuthState.Unauthenticated())
+            return result
+        }
+        val authData = result.getOrThrow()
+        return try {
             val token = authProvider.extractIdToken(authData)
             val bridge = AuthTokenProviderBridge(
                 initialToken = token,
@@ -413,10 +429,18 @@ class ConvexClientWithAuth<T>(
                         ?.let { authProvider.extractIdToken(it) }
                 }
             )
-            authBridge = bridge
             ffiClient.setAuthCallback(bridge)
-            _authState.emit(AuthState.Authenticated(authData))
-        }.onFailure { _authState.emit(AuthState.Unauthenticated()) }
+            authBridge = bridge
+            val state = AuthState.Authenticated(authData)
+            authenticatedState = state
+            _authState.emit(state)
+            Result.success(authData)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            _authState.emit(authenticatedState ?: AuthState.Unauthenticated())
+            Result.failure(error)
+        }
     }
 
     /**
@@ -433,13 +457,14 @@ class ConvexClientWithAuth<T>(
                     authBridge?.let { ffiClient.setAuthCallback(it) }
                 } else {
                     // The session is no longer valid. Signing out deletes its cached results.
-                    authBridge = null
                     ffiClient.setAuthCallback(null)
+                    authBridge = null
+                    authenticatedState = null
                     _authState.emit(AuthState.Unauthenticated())
                 }
             } catch (e: Exception) {
                 Log.e("ConvexClientWithAuth", "Error handling token refresh", e)
-                _authState.emit(AuthState.Unauthenticated())
+                _authState.emit(authenticatedState ?: AuthState.Unauthenticated())
             }
         }
     }
