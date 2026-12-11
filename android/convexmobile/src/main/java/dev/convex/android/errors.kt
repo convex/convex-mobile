@@ -46,6 +46,7 @@ class InternalError(message: String, cause: Throwable? = null) : Exception(messa
 fun ClientException.toError() = when (this) {
     is ClientException.ConvexException -> ConvexError.from(this)
     is ClientException.InternalException -> InternalError.from(this)
+    is ClientException.QueryLoading -> QueryLoading()
     is ClientException.ServerException -> ServerError.from(this)
 }
 /**

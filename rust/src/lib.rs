@@ -35,6 +35,9 @@ pub enum ClientError {
     /// function.
     #[error("ServerError: {msg}")]
     ServerError { msg: String },
+    /// A subscription lost its previous result and went back to loading.
+    #[error("QueryLoading")]
+    QueryLoading,
 }
 
 impl From<anyhow::Error> for ClientError {
