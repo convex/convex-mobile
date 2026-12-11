@@ -13,6 +13,7 @@ import kotlinx.coroutines.yield
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -121,6 +122,23 @@ class ConvexClientWithAuthTest {
         assertTrue(flowResults[0] is AuthState.Unauthenticated)
         assertTrue(flowResults[1] is AuthState.AuthLoading)
         assertTrue(flowResults[2] is AuthState.Unauthenticated)
+    }
+
+    @Test
+    fun failed_reauthentication_restores_the_previous_authenticated_state() = runTest {
+        val (client, ffiClient, authProvider) = createClient()
+        client.login(ApplicationProvider.getApplicationContext())
+        val previousAuthProvider = ffiClient.receivedAuthProvider
+        assertNotNull(previousAuthProvider)
+
+        authProvider.simulateFailure = true
+        val result = client.loginFromCache()
+
+        assertTrue(result.isFailure)
+        assertSame(previousAuthProvider, ffiClient.receivedAuthProvider)
+        val authState = client.authState.value
+        assertTrue(authState is AuthState.Authenticated<*>)
+        assertEquals(FakeCredentials, (authState as AuthState.Authenticated<*>).userInfo)
     }
 
     @Test

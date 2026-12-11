@@ -2,6 +2,8 @@ package dev.convex.android
 
 import android.content.Context
 import android.util.Log
+import java.io.File
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -11,6 +13,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.callbackFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -42,6 +45,51 @@ typealias Float32 = @Serializable(Float64ToFloatDecoder::class) Float
 typealias ConvexNum = Contextual
 
 /**
+ * Where [ConvexClient] caches query results across runs.
+ *
+ * @param directory the directory for the cache's database file, e.g. [defaultQueryCacheDirectory]
+ * @param maxBytes the most bytes of query results to keep, keeping the newest; null for the
+ * default (2 MB)
+ */
+data class QueryCacheOptions(
+    val directory: String,
+    val maxBytes: Long? = null,
+) {
+    internal fun toFfi() = QueryCacheConfig(
+        directory = directory,
+        maxBytes = maxBytes?.toULong(),
+    )
+}
+
+/**
+ * A query result from [ConvexClient.subscribeWithCacheInfo].
+ *
+ * @param cachedAtMillis set when [value] was restored from the query cache and the server hasn't
+ * confirmed it in this run yet: when the server last sent it, in milliseconds since the Unix epoch.
+ * The subscription sends the server's result once it arrives, even if it's the same.
+ */
+data class QueryUpdate<T>(val value: T, val cachedAtMillis: Long?) {
+    val isCached: Boolean get() = cachedAtMillis != null
+}
+
+private fun defaultFfiClientFactory(
+    queryCache: QueryCacheOptions?
+): (String, String, WebSocketStateSubscriber?) -> MobileConvexClientInterface =
+    { deploymentUrl, clientId, webSocketStateSubscriber ->
+        MobileConvexClient(deploymentUrl, clientId, webSocketStateSubscriber, queryCache?.toFfi())
+    }
+
+/**
+ * A directory for [ConvexClient]'s `queryCacheDirectory` that's private to the app, excluded from
+ * backups and separate for each deployment.
+ */
+fun defaultQueryCacheDirectory(context: Context, deploymentUrl: String): String =
+    File(
+        File(context.noBackupFilesDir, "ConvexQueryCache"),
+        deploymentUrl.replace(Regex("[^A-Za-z0-9]"), "_")
+    ).path
+
+/**
  * A client API for interacting with a Convex backend.
  *
  * Handles marshalling of data between calling code and the [convex-mobile]() and
@@ -49,10 +97,18 @@ typealias ConvexNum = Contextual
  *
  * Consumers of this client should use Kotlin's JSON serialization to handle data sent to/from the
  * Convex backend.
+ *
+ * @param queryCacheDirectory if set, the latest query results are saved in this directory and shown
+ * by subscriptions in later runs until fresh results arrive, including while offline. Use one
+ * directory per client, e.g. [defaultQueryCacheDirectory]. The cache holds the results of the user
+ * signed in last, and signing out or in as someone else deletes them.
+ * @param queryCache the query cache with more settings than [queryCacheDirectory]; overrides it
  */
 open class ConvexClient(
     deploymentUrl: String,
-    ffiClientFactory: (deploymentUrl: String, clientId: String, webSocketStateSubscriber: WebSocketStateSubscriber?) -> MobileConvexClientInterface = ::MobileConvexClient
+    queryCacheDirectory: String? = null,
+    queryCache: QueryCacheOptions? = queryCacheDirectory?.let { QueryCacheOptions(it) },
+    ffiClientFactory: (deploymentUrl: String, clientId: String, webSocketStateSubscriber: WebSocketStateSubscriber?) -> MobileConvexClientInterface = defaultFfiClientFactory(queryCache)
 ) {
     private val _webSocketStateFlow = MutableStateFlow(WebSocketState.CONNECTING)
     private val webSocketStateSubscriber = object : WebSocketStateSubscriber {
@@ -83,6 +139,9 @@ open class ConvexClient(
      * If there is an error generating [T], the [Result] will contain either a [ConvexError] (for
      * application specific errors) or a [ServerError].
      *
+     * A [Result] failing with [QueryLoading] means the query lost the result emitted before, so
+     * stop showing it, e.g. cached results removed at sign-out.
+     *
      * The upstream Convex subscription will be canceled if whatever is subscribed to the [Flow]
      * stops listening.
      *
@@ -90,15 +149,24 @@ open class ConvexClient(
      */
     inline fun <reified T> subscribe(
         name: String, args: Map<String, Any?>? = null
-    ): Flow<Result<T>> = callbackFlow {
+    ): Flow<Result<T>> = subscribeWithCacheInfo<T>(name, args).map { result -> result.map { it.value } }
+
+    /**
+     * Like [subscribe], but each result says whether it was restored from the query cache (see
+     * [QueryUpdate]), e.g. to show that it may be out of date.
+     */
+    inline fun <reified T> subscribeWithCacheInfo(
+        name: String, args: Map<String, Any?>? = null
+    ): Flow<Result<QueryUpdate<T>>> = callbackFlow {
         val subscription = ffiClient.subscribe(
             name,
             args?.mapValues { it.value.toJsonElement().toString() } ?: mapOf(),
             object : QuerySubscriber {
-                override fun onUpdate(value: String) {
+                override fun onUpdate(value: String, cachedServerTs: ULong?) {
                     try {
                         val data = jsonApi.decodeFromString<T>(value)
-                        trySend(Result.success(data))
+                        val cachedAtMillis = cachedServerTs?.let { (it / 1_000_000u).toLong() }
+                        trySend(Result.success(QueryUpdate(data, cachedAtMillis)))
                     } catch (e: Throwable) {
                         // Don't catch when https://github.com/mozilla/uniffi-rs/issues/2194 is fixed.
                         // Ideally any unchecked exception that happens here goes uncaught and triggers
@@ -108,6 +176,10 @@ open class ConvexClient(
                         Log.e("QuerySubscriber.onUpdate", message, e)
                         cancel(message, e)
                     }
+                }
+
+                override fun onLoading() {
+                    trySend(Result.failure(QueryLoading()))
                 }
 
                 override fun onError(message: String, value: String?) {
@@ -208,6 +280,58 @@ open class ConvexClient(
     suspend fun mutation(name: String, args: Map<String, Any?>? = null) {
         mutation<Unit?>(name = name, args = args)
     }
+
+    /**
+     * Executes the mutation with the given [name] and [args], applying [optimisticUpdate] to local
+     * query results while it's in flight, and returns the result.
+     *
+     * If [optimisticUpdate] throws when the mutation is called, the mutation isn't sent and this
+     * rethrows its exception.
+     *
+     * @param T data type that will be decoded from JSON and returned
+     */
+    suspend inline fun <reified T> mutation(
+        name: String,
+        args: Map<String, Any?>? = null,
+        noinline optimisticUpdate: OptimisticUpdate
+    ): T {
+        val adapter = optimisticUpdateAdapter(optimisticUpdate)
+        try {
+            val jsonData = ffiClient.mutationWithOptimisticUpdate(
+                name,
+                args?.mapValues { it.value.toJsonElement().toString() } ?: mapOf(),
+                adapter)
+            try {
+                return jsonApi.decodeFromString<T>(jsonData)
+            } catch (e: Throwable) {
+                throw InternalError(
+                    "Failed to decode JSON, ensure you're using types compatible with Convex in your return value",
+                    e
+                )
+            }
+        } catch (e: ClientException) {
+            throw adapter.firstRunError ?: e.toError()
+        }
+    }
+
+    /**
+     * Executes the mutation with the given [name] and [args], applying [optimisticUpdate] to local
+     * query results while it's in flight.
+     *
+     * This version requires that the remote mutation returns null or no value.
+     */
+    @JvmName("voidMutationWithOptimisticUpdate")
+    suspend fun mutation(
+        name: String,
+        args: Map<String, Any?>? = null,
+        optimisticUpdate: OptimisticUpdate
+    ) {
+        mutation<Unit?>(name = name, args = args, optimisticUpdate = optimisticUpdate)
+    }
+
+    @PublishedApi
+    internal fun optimisticUpdateAdapter(update: OptimisticUpdate): OptimisticUpdateAdapter =
+        OptimisticUpdateAdapter(update)
 }
 
 /**
@@ -219,10 +343,13 @@ class ConvexClientWithAuth<T>(
     deploymentUrl: String,
     private val authProvider: AuthProvider<T>,
     private val coroutineScope: CoroutineScope = CoroutineScope(SupervisorJob()),
-    ffiClientFactory: (deploymentUrl: String, clientId: String, webSocketSocketStateSubscriber: WebSocketStateSubscriber?) -> MobileConvexClientInterface = ::MobileConvexClient
-) : ConvexClient(deploymentUrl, ffiClientFactory) {
+    queryCacheDirectory: String? = null,
+    queryCache: QueryCacheOptions? = queryCacheDirectory?.let { QueryCacheOptions(it) },
+    ffiClientFactory: (deploymentUrl: String, clientId: String, webSocketSocketStateSubscriber: WebSocketStateSubscriber?) -> MobileConvexClientInterface = defaultFfiClientFactory(queryCache)
+) : ConvexClient(deploymentUrl, queryCacheDirectory, queryCache, ffiClientFactory) {
     private val _authState = MutableStateFlow<AuthState<T>>(AuthState.Unauthenticated())
     private var authBridge: AuthTokenProviderBridge? = null
+    private var authenticatedState: AuthState.Authenticated<T>? = null
 
     /**
      * A [Flow] of [AuthState] that represents the authentication state of this client instance.
@@ -232,9 +359,10 @@ class ConvexClientWithAuth<T>(
     /**
      * Triggers a UI driven login flow and updates the [authState].
      *
-     * The [authState] is set to [AuthState.AuthLoading] immediately upon calling this method and
-     * will change to either [AuthState.Authenticated] or [AuthState.Unauthenticated] depending on
-     * the result.
+     * The [authState] is set to [AuthState.AuthLoading] immediately upon calling this method. A
+     * successful login publishes [AuthState.Authenticated]. A failed login restores the previous
+     * authenticated state when its provider is still installed, or publishes
+     * [AuthState.Unauthenticated] otherwise.
      */
     suspend fun login(context: Context): Result<T> =
         loginWithStrategy { cb -> authProvider.login(context, cb) }
@@ -244,13 +372,13 @@ class ConvexClientWithAuth<T>(
      * updates the [authState].
      *
      * If no credentials were previously stored, or if there is an error reusing stored credentials,
-     * the resulting [authState] will be [AuthState.Unauthenticated]. If supported by the
-     * [AuthProvider], a call to [login] should store another set of credentials upon successful
-     * authentication.
+     * the resulting [authState] will be [AuthState.Unauthenticated] unless an authenticated provider
+     * was already installed. In that case its previous [AuthState.Authenticated] state is restored
+     * so [authState] continues to describe the connection. If supported by the [AuthProvider], a call
+     * to [login] should store another set of credentials upon successful authentication.
      *
      * The [authState] is set to [AuthState.AuthLoading] immediately upon calling this method and
-     * will change to either [AuthState.Authenticated] or [AuthState.Unauthenticated] depending on
-     * the result.
+     * then changes according to the success or restoration rules above.
      *
      * @throws NotImplementedError if the [AuthProvider] doesn't support [loginFromCache]
      */
@@ -260,13 +388,15 @@ class ConvexClientWithAuth<T>(
     /**
      * Triggers a logout flow and updates the [authState].
      *
-     * The [authState] will change to [AuthState.Unauthenticated] if logout is successful.
+     * The [authState] will change to [AuthState.Unauthenticated] if logout is successful, which
+     * also deletes cached query results.
      */
     suspend fun logout(context: Context): Result<Void?> {
         val result = authProvider.logout(context)
         if (result.isSuccess) {
-            authBridge = null
             ffiClient.setAuthCallback(null)
+            authBridge = null
+            authenticatedState = null
             _authState.emit(AuthState.Unauthenticated())
         }
         return result
@@ -277,8 +407,20 @@ class ConvexClientWithAuth<T>(
     ): Result<T> {
         _authState.emit(AuthState.AuthLoading())
         val idTokenHandler = onIdTokenHandler()
-        val result = strategy(idTokenHandler)
-        return result.onSuccess { authData ->
+        val result = try {
+            strategy(idTokenHandler)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            _authState.emit(authenticatedState ?: AuthState.Unauthenticated())
+            return Result.failure(error)
+        }
+        if (result.isFailure) {
+            _authState.emit(authenticatedState ?: AuthState.Unauthenticated())
+            return result
+        }
+        val authData = result.getOrThrow()
+        return try {
             val token = authProvider.extractIdToken(authData)
             val bridge = AuthTokenProviderBridge(
                 initialToken = token,
@@ -287,10 +429,18 @@ class ConvexClientWithAuth<T>(
                         ?.let { authProvider.extractIdToken(it) }
                 }
             )
-            authBridge = bridge
             ffiClient.setAuthCallback(bridge)
-            _authState.emit(AuthState.Authenticated(authData))
-        }.onFailure { _authState.emit(AuthState.Unauthenticated()) }
+            authBridge = bridge
+            val state = AuthState.Authenticated(authData)
+            authenticatedState = state
+            _authState.emit(state)
+            Result.success(authData)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            _authState.emit(authenticatedState ?: AuthState.Unauthenticated())
+            Result.failure(error)
+        }
     }
 
     /**
@@ -306,13 +456,15 @@ class ConvexClientWithAuth<T>(
                     authBridge?.updateToken(token)
                     authBridge?.let { ffiClient.setAuthCallback(it) }
                 } else {
-                    authBridge = null
+                    // The session is no longer valid. Signing out deletes its cached results.
                     ffiClient.setAuthCallback(null)
+                    authBridge = null
+                    authenticatedState = null
                     _authState.emit(AuthState.Unauthenticated())
                 }
             } catch (e: Exception) {
                 Log.e("ConvexClientWithAuth", "Error handling token refresh", e)
-                _authState.emit(AuthState.Unauthenticated())
+                _authState.emit(authenticatedState ?: AuthState.Unauthenticated())
             }
         }
     }
