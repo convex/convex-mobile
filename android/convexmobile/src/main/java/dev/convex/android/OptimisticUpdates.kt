@@ -17,6 +17,10 @@ import kotlinx.serialization.json.JsonElement
  *
  * If it throws, its writes are undone. On the first run the mutation isn't sent and the exception
  * is rethrown from the mutation call; on a replay the update is dropped.
+ *
+ * With a query cache, an update doesn't apply to cached results. Until the server has sent a query's
+ * result in this run, [OptimisticLocalStore.getQuery] returns null for it and its subscribers keep
+ * the cached result, so an update to a cached list made offline doesn't show until the app is online.
  */
 typealias OptimisticUpdate = (store: OptimisticLocalStore) -> Unit
 
