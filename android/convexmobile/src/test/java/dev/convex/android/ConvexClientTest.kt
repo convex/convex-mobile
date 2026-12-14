@@ -4,8 +4,12 @@ import android.content.Context
 import dev.convex.android.testing.CallKey
 import dev.convex.android.testing.FakeFfiClient
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
@@ -474,6 +478,33 @@ class ConvexClientTest {
             .get(AuthState.Authenticated<UnitTestCredentials>::userInfo)
             .isEqualTo(UnitTestCredentials)
     }
+
+    @Test
+    fun `a token pushed during a refresh is set once the refresh ends`() = runTest {
+        var callbacksSet = 0
+        val countingClient = object : MobileConvexClientInterface by ffiClient {
+            override suspend fun setAuthCallback(provider: AuthTokenProvider?) {
+                callbacksSet += 1
+                ffiClient.setAuthCallback(provider)
+            }
+        }
+        val authClient = ConvexClientWithAuth(
+            "foo://bar",
+            PushingAuthProvider(),
+            coroutineScope = this
+        ) { _, _, _ -> countingClient }
+        assertTrue(authClient.loginFromCache().isSuccess)
+        runCurrent()
+        callbacksSet = 0
+
+        // The Rust client drops this refresh if the callback is set while it runs.
+        val refresh = async { ffiClient.receivedAuthProvider!!.fetchToken(forceRefresh = true) }
+        advanceTimeBy(40)
+        expectThat(callbacksSet).isEqualTo(0)
+        expectThat(refresh.await()).isEqualTo("token 2")
+        runCurrent()
+        expectThat(callbacksSet).isEqualTo(1)
+    }
 }
 
 @Serializable
@@ -500,4 +531,24 @@ private class UnitTestAuthProvider : AuthProvider<UnitTestCredentials> {
     override suspend fun logout(context: Context): Result<Void?> = Result.success(null)
 
     override fun extractIdToken(authResult: UnitTestCredentials): String = "token"
+}
+
+/** Passes its new token to `onIdToken` in `loginFromCache`, 50 ms before it returns it. */
+private class PushingAuthProvider : AuthProvider<String> {
+    private var logins = 0
+
+    override suspend fun login(context: Context, onIdToken: (String?) -> Unit): Result<String> =
+        loginFromCache(onIdToken)
+
+    override suspend fun loginFromCache(onIdToken: (String?) -> Unit): Result<String> {
+        logins += 1
+        val token = "token $logins"
+        onIdToken(token)
+        delay(50)
+        return Result.success(token)
+    }
+
+    override suspend fun logout(context: Context): Result<Void?> = Result.success(null)
+
+    override fun extractIdToken(authResult: String): String = authResult
 }
