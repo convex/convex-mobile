@@ -150,8 +150,14 @@ open class ConvexClient(
      * [CancellationException].
      *
      * A [Result] failing with [QueryLoading] means the query lost the result emitted before, so
-     * stop showing it. That happens e.g. when the user signs out, or when an optimistic update sets
-     * the query to loading. The [Flow] goes on and emits the query's next result.
+     * stop showing it. That happens e.g. when an optimistic update sets the query to loading. The
+     * [Flow] goes on and emits the query's next result.
+     *
+     * After the user signs out or someone else signs in, the last result is still the previous
+     * user's until the server sends the new user's. With a query cache, the [Flow] emits
+     * [QueryLoading] right away if that result is a cached one or the client is disconnected, and
+     * later if the client finds that it lost the connection, which can take 30 seconds. A [Flow]
+     * collected after the user changed doesn't start with the previous user's result.
      *
      * The upstream Convex subscription will be canceled if whatever is subscribed to the [Flow]
      * stops listening.
