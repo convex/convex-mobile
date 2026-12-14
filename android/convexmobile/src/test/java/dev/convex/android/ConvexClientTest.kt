@@ -3,10 +3,12 @@ package dev.convex.android
 import android.content.Context
 import dev.convex.android.testing.CallKey
 import dev.convex.android.testing.FakeFfiClient
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.junit.Before
@@ -20,6 +22,7 @@ import strikt.assertions.isA
 import strikt.assertions.isEqualTo
 import strikt.assertions.isFailure
 import strikt.assertions.isFalse
+import strikt.assertions.isNull
 import strikt.assertions.isSuccess
 import strikt.assertions.isTrue
 import strikt.assertions.message
@@ -291,6 +294,63 @@ class ConvexClientTest {
         ffiClient.sendSubscriptionLoading(QUERY_NAME, QUERY_ARGS)
 
         expectThat(observed.last()).isA<QueryLoading>()
+    }
+
+    /** A cached result from when the app's [Foo] had another field. */
+    private fun sendUndecodableCachedFoo() = ffiClient.sendSubscriptionData(
+        QUERY_NAME, QUERY_ARGS, """{"oldField": 1}""", cachedServerTs = 1_767_225_600_000_000_000u
+    )
+
+    @Test
+    fun `subscribe skips a cached result it can't decode`() = runTest {
+        val updates = mutableListOf<Result<QueryUpdate<Foo>>>()
+
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            client.subscribeWithCacheInfo<Foo>(QUERY_NAME, QUERY_ARGS).collect(updates::add)
+        }
+        sendUndecodableCachedFoo()
+        ffiClient.sendSubscriptionData(
+            QUERY_NAME,
+            QUERY_ARGS,
+            Json.encodeToString(Foo(bar = "from the server"))
+        )
+
+        expectThat(updates.toList()).isEqualTo(
+            listOf(Result.success(QueryUpdate(Foo(bar = "from the server"), cachedAtMillis = null)))
+        )
+    }
+
+    @Test
+    fun `subscribe Flow ends when it can't decode the server's result`() = runTest {
+        var error: CancellationException? = null
+
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            try {
+                client.subscribe<Foo>(QUERY_NAME, QUERY_ARGS).collect {}
+            } catch (e: CancellationException) {
+                error = e
+            }
+        }
+        sendUndecodableCachedFoo()
+        expectThat(error).isNull()
+        ffiClient.sendSubscriptionData(QUERY_NAME, QUERY_ARGS, """{"oldField": 1}""")
+
+        val firstCause = generateSequence<Throwable>(error) { it.cause }.last()
+        expectThat(firstCause).isA<SerializationException>()
+        expectThat(ffiClient.hasSubscriptionFor(QUERY_NAME, QUERY_ARGS)).isFalse()
+    }
+
+    @Test
+    fun `subscribe Flow doesn't say a skipped cached result was taken away`() = runTest {
+        val results = mutableListOf<Result<Foo>>()
+
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            client.subscribe<Foo>(QUERY_NAME, QUERY_ARGS).collect(results::add)
+        }
+        sendUndecodableCachedFoo()
+        ffiClient.sendSubscriptionLoading(QUERY_NAME, QUERY_ARGS)
+
+        expectThat(results.toList()).isEqualTo(listOf())
     }
 
     @Test

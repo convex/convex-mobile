@@ -76,10 +76,19 @@ class FakeFfiClient : MobileConvexClientInterface {
         }
     }
 
-    fun sendSubscriptionData(name: String, args: Map<String, Any?>, data: String) {
+    /**
+     * @param cachedServerTs set to send [data] as a result restored from the query cache: when the
+     * server last sent it, in nanoseconds since the Unix epoch
+     */
+    fun sendSubscriptionData(
+        name: String,
+        args: Map<String, Any?>,
+        data: String,
+        cachedServerTs: ULong? = null
+    ) {
         subscriptions[CallKey(
             name, args.mapValues { it.value.toJsonElement().toString() })]
-            .orEmpty().toList().forEach { it.onUpdate(data, null) }
+            .orEmpty().toList().forEach { it.onUpdate(data, cachedServerTs) }
     }
 
     fun sendSubscriptionLoading(name: String, args: Map<String, Any?>) {

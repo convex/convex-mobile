@@ -139,6 +139,11 @@ open class ConvexClient(
      * If there is an error generating [T], the [Result] will contain either a [ConvexError] (for
      * application specific errors) or a [ServerError].
      *
+     * With a query cache, the first result can be one cached in an earlier run. If it can't be
+     * decoded as [T], e.g. because an app update changed [T], it's skipped and the [Flow] waits for
+     * the server's result. A result from the server that can't be decoded ends the [Flow] with a
+     * [CancellationException].
+     *
      * A [Result] failing with [QueryLoading] means the query lost the result emitted before, so
      * stop showing it, e.g. cached results removed at sign-out.
      *
@@ -162,11 +167,15 @@ open class ConvexClient(
             name,
             args?.mapValues { it.value.toJsonElement().toString() } ?: mapOf(),
             object : QuerySubscriber {
+                @Volatile
+                private var sentResult = false
+
                 override fun onUpdate(value: String, cachedServerTs: ULong?) {
                     try {
                         val data = jsonApi.decodeFromString<T>(value)
                         val cachedAtMillis = cachedServerTs?.let { (it / 1_000_000u).toLong() }
                         trySend(Result.success(QueryUpdate(data, cachedAtMillis)))
+                        sentResult = true
                     } catch (e: Throwable) {
                         // Don't catch when https://github.com/mozilla/uniffi-rs/issues/2194 is fixed.
                         // Ideally any unchecked exception that happens here goes uncaught and triggers
@@ -174,15 +183,26 @@ open class ConvexClient(
                         // data.
                         val message = "error handling data from FFI"
                         Log.e("QuerySubscriber.onUpdate", message, e)
-                        cancel(message, e)
+                        // An earlier version of the app may have cached this with a shape T no
+                        // longer decodes. The Rust client calls onUpdate again with the server's
+                        // result and caches that instead, so skip this one rather than end the
+                        // Flow in every run.
+                        if (cachedServerTs == null) {
+                            cancel(message, e)
+                        }
                     }
                 }
 
                 override fun onLoading() {
-                    trySend(Result.failure(QueryLoading()))
+                    // The Rust client also calls this after a cached result that onUpdate skipped,
+                    // when the Flow has sent nothing to take away.
+                    if (sentResult) {
+                        trySend(Result.failure(QueryLoading()))
+                    }
                 }
 
                 override fun onError(message: String, value: String?) {
+                    sentResult = true
                     if (value == null) {
                         // This is a server error of some sort.
                         trySend(Result.failure(ServerError(message)))
