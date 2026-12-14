@@ -6,6 +6,7 @@ import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.awaitClose
@@ -18,6 +19,7 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Contextual
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
@@ -398,8 +400,8 @@ class ConvexClientWithAuth<T>(
      * Triggers a UI driven login flow and updates the [authState].
      *
      * The [authState] is set to [AuthState.AuthLoading] immediately upon calling this method. A
-     * successful login publishes [AuthState.Authenticated]. A failed login restores the previous
-     * authenticated state when its provider is still installed, or publishes
+     * successful login publishes [AuthState.Authenticated]. A login that fails or is canceled restores
+     * the previous authenticated state when its provider is still installed, or publishes
      * [AuthState.Unauthenticated] otherwise.
      */
     suspend fun login(context: Context): Result<T> =
@@ -437,8 +439,13 @@ class ConvexClientWithAuth<T>(
         return result
     }
 
-    /** Runs [change] once no other auth change is running. */
-    private suspend fun changeAuth(change: suspend () -> Unit) = authMutex.withLock { change() }
+    /**
+     * Runs [change] once no other auth change is running. Canceling the caller doesn't interrupt it,
+     * since the Rust client might then have a different user from [authState].
+     */
+    private suspend fun changeAuth(change: suspend () -> Unit) = withContext(NonCancellable) {
+        authMutex.withLock { change() }
+    }
 
     /** Call this from [changeAuth]. */
     private suspend fun signOut() {
@@ -447,7 +454,7 @@ class ConvexClientWithAuth<T>(
         _authState.emit(AuthState.Unauthenticated())
     }
 
-    /** Publishes who is still logged in, after an auth change that failed. */
+    /** Publishes who is still logged in, after an auth change that failed or was canceled. */
     private suspend fun restoreAuthState() = changeAuth {
         _authState.emit(installedLogin?.state ?: AuthState.Unauthenticated())
     }
@@ -461,6 +468,7 @@ class ConvexClientWithAuth<T>(
         val result = try {
             strategy(idTokenHandler)
         } catch (error: CancellationException) {
+            restoreAuthState()
             throw error
         } catch (error: Exception) {
             restoreAuthState()
@@ -487,8 +495,6 @@ class ConvexClientWithAuth<T>(
                 _authState.emit(state)
             }
             Result.success(authData)
-        } catch (error: CancellationException) {
-            throw error
         } catch (error: Exception) {
             restoreAuthState()
             Result.failure(error)

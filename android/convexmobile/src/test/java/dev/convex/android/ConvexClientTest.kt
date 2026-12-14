@@ -7,6 +7,7 @@ import dev.convex.android.testing.FakeFfiClient
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -16,6 +17,7 @@ import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.encodeToString
@@ -636,6 +638,53 @@ class ConvexClientTest {
         assertTrue(token.isCompleted)
         expectThat(token.await()).isEqualTo("token 1")
     }
+
+    @Test
+    fun `a canceled login restores the previous auth state`() = runTest {
+        val rustClient = RefreshingFfiClient(this)
+        val authClient = createAuthClient(rustClient, PushingAuthProvider())
+        val firstLogin = launch { authClient.loginFromCache() }
+        advanceTimeBy(20)
+        assertTrue(authClient.authState.value is AuthState.AuthLoading)
+        firstLogin.cancel()
+        advanceUntilIdle()
+        assertTrue(authClient.authState.value is AuthState.Unauthenticated)
+
+        assertTrue(authClient.loginFromCache().isSuccess)
+        val secondLogin = launch { authClient.loginFromCache() }
+        advanceTimeBy(20)
+        secondLogin.cancel()
+        advanceUntilIdle()
+        assertTrue(authClient.authState.value is AuthState.Authenticated)
+    }
+
+    @Test
+    fun `a login canceled after the provider has logged in still finishes`() = runTest {
+        val rustClient = RefreshingFfiClient(this)
+        val authClient = createAuthClient(rustClient, PushingAuthProvider())
+        val login = launch { authClient.loginFromCache() }
+        advanceTimeBy(55)
+        assertTrue(rustClient.provider != null)
+        login.cancel()
+        advanceUntilIdle()
+        assertTrue(authClient.authState.value is AuthState.Authenticated)
+    }
+
+    @Test
+    fun `a logout canceled while the provider logs out still finishes`() = runTest {
+        val rustClient = RefreshingFfiClient(this)
+        val authClient = createAuthClient(rustClient, PushingAuthProvider())
+        assertTrue(authClient.loginFromCache().isSuccess)
+        advanceUntilIdle()
+
+        val logout = launch { authClient.logout(ContextWrapper(null)) }
+        advanceTimeBy(5)
+        logout.cancel()
+        advanceUntilIdle()
+
+        expectThat(rustClient.provider).isNull()
+        assertTrue(authClient.authState.value is AuthState.Unauthenticated)
+    }
 }
 
 /**
@@ -689,7 +738,7 @@ private class UnitTestAuthProvider : AuthProvider<UnitTestCredentials> {
 
 /**
  * Passes its new token to `onIdToken` in `loginFromCache`, 50 ms before it returns it. Its `logout`
- * takes 10 ms.
+ * takes 10 ms and can't be canceled, like one that waits for a callback with `suspendCoroutine`.
  */
 private class PushingAuthProvider : AuthProvider<String> {
     private var logins = 0
@@ -706,7 +755,7 @@ private class PushingAuthProvider : AuthProvider<String> {
     }
 
     override suspend fun logout(context: Context): Result<Void?> {
-        delay(10)
+        withContext(NonCancellable) { delay(10) }
         return Result.success(null)
     }
 
