@@ -57,7 +57,8 @@ data class QueryCacheOptions(
 ) {
     internal fun toFfi() = QueryCacheConfig(
         directory = directory,
-        maxBytes = maxBytes?.toULong(),
+        // toULong turns a negative number into a huge one.
+        maxBytes = maxBytes?.coerceAtLeast(0)?.toULong(),
     )
 }
 

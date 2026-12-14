@@ -323,6 +323,13 @@ class ConvexClientTest {
         expectThat(results[1].exceptionOrNull()).isA<QueryLoading>()
     }
 
+    @Test
+    fun `negative query cache size keeps nothing`() {
+        val ffiConfig = QueryCacheOptions(directory = "cache", maxBytes = -1).toFfi()
+
+        expectThat(ffiConfig.maxBytes).isEqualTo(0u)
+    }
+
     /** A cached result from when the app's [Foo] had another field. */
     private fun sendUndecodableCachedFoo() = ffiClient.sendSubscriptionData(
         QUERY_NAME, QUERY_ARGS, """{"oldField": 1}""", cachedServerTs = 1_767_225_600_000_000_000u
