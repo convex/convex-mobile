@@ -91,10 +91,18 @@ class FakeFfiClient : MobileConvexClientInterface {
             .orEmpty().toList().forEach { it.onUpdate(data, cachedServerTs) }
     }
 
-    fun sendSubscriptionLoading(name: String, args: Map<String, Any?>) {
+    /**
+     * @param userChanged whether the query is loading again because the user signed out or someone
+     * else signed in
+     */
+    fun sendSubscriptionLoading(
+        name: String,
+        args: Map<String, Any?>,
+        userChanged: Boolean = false
+    ) {
         subscriptions[CallKey(
             name, args.mapValues { it.value.toJsonElement().toString() })]
-            .orEmpty().toList().forEach(QuerySubscriber::onLoading)
+            .orEmpty().toList().forEach { it.onLoading(userChanged) }
     }
 
     fun sendSubscriptionError(

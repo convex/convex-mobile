@@ -36,7 +36,8 @@ pub enum ClientError {
     /// function.
     #[error("ServerError: {msg}")]
     ServerError { msg: String },
-    /// A subscription lost its previous result and went back to loading.
+    /// A subscription lost its last result and is loading again. Passed to the
+    /// app by the Swift and Kotlin clients, from [QuerySubscriber::on_loading].
     #[error("QueryLoading")]
     QueryLoading,
 }
@@ -57,31 +58,41 @@ pub trait QuerySubscriber: Send + Sync {
 
     fn on_error(&self, message: String, value: Option<String>) -> ();
 
-    /// The query lost the result passed to the last call, so the app must stop
-    /// showing it, e.g. cached results removed at sign-out, or an optimistic
-    /// update setting the query to loading. Not called before the first
-    /// result.
-    fn on_loading(&self) -> ();
+    /// The query lost its last result and is loading again.
+    ///
+    /// `user_changed`: whether the signed-in user signed out or someone else
+    /// signed in, so the result is the previous user's and the app must stop
+    /// showing it. If `false`, the app can show it until the next result, e.g.
+    /// when an optimistic update set the query to loading, or the server
+    /// rejected an expired token and the cached result is hidden until the
+    /// client has a new one.
+    ///
+    /// Not called before the first result. Called a second time, with
+    /// `user_changed`, if the user changes while the query is loading again.
+    fn on_loading(&self, user_changed: bool) -> ();
 }
 
-/// Passes `state` to `subscriber`. `has_result` records whether the subscriber
-/// is holding a result or error that a later loading state takes away.
+/// Passes `state`, the last one a [convex::QueryStateStream] yielded, to
+/// `subscriber`. `cached_server_ts` and `user_changed` are what the stream's
+/// methods of those names return, and `had_result` records whether it has
+/// yielded a result.
 fn notify_subscriber(
     subscriber: &dyn QuerySubscriber,
     state: QueryState,
     cached_server_ts: Option<u64>,
-    has_result: &mut bool,
+    user_changed: bool,
+    had_result: &mut bool,
 ) {
     let result = match state {
         QueryState::Loading => {
-            if std::mem::take(has_result) {
-                subscriber.on_loading();
+            if *had_result {
+                subscriber.on_loading(user_changed);
             }
             return;
         },
         QueryState::Result(result) => result,
     };
-    *has_result = true;
+    *had_result = true;
     match result {
         FunctionResult::Value(value) => subscriber.on_update(
             serde_json::to_string(&serde_json::Value::from(value)).unwrap(),
@@ -407,7 +418,7 @@ impl MobileConvexClient {
         self.rt.spawn(async move {
             let cancel_fut = cancel_receiver.fuse();
             pin_mut!(cancel_fut);
-            let mut has_result = false;
+            let mut had_result = false;
             loop {
                 select_biased! {
                     state = states.next().fuse() => {
@@ -419,7 +430,8 @@ impl MobileConvexClient {
                             subscriber.as_ref(),
                             state,
                             states.cached_server_ts(),
-                            &mut has_result,
+                            states.user_changed(),
+                            &mut had_result,
                         );
                     },
                     _ = cancel_fut => {
@@ -626,6 +638,7 @@ mod tests {
     use convex::{
         base_client::BaseConvexClient, FunctionResult, QueryState, Value, WebSocketState,
     };
+    use futures::executor::block_on;
     use maplit::btreemap;
     use tokio::sync::mpsc;
 
@@ -846,31 +859,109 @@ mod tests {
             self.0.lock().push(message);
         }
 
-        fn on_loading(&self) {
-            self.0.lock().push("loading".into());
+        fn on_loading(&self, user_changed: bool) {
+            let reason = if user_changed { ", user changed" } else { "" };
+            self.0.lock().push(format!("loading{reason}"));
         }
+    }
+
+    /// Returns the calls made since the last time, once there are any.
+    fn next_calls(calls: &Calls) -> Vec<String> {
+        for _ in 0..500 {
+            let calls = std::mem::take(&mut *calls.0.lock());
+            if !calls.is_empty() {
+                return calls;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the subscriber wasn't called in 5 seconds");
+    }
+
+    /// Sets the result of `messages:list` to this JSON, or to loading.
+    struct SetMessages(Option<&'static str>);
+
+    impl MobileOptimisticUpdate for SetMessages {
+        fn apply(&self, store: Arc<MobileOptimisticLocalStore>) -> Result<(), ClientError> {
+            store.set_query(
+                "messages:list".into(),
+                HashMap::new(),
+                self.0.map(String::from),
+            )
+        }
+    }
+
+    #[test]
+    fn test_loading_says_whether_the_user_changed() {
+        // The deployment can't be reached, so optimistic updates provide the
+        // results, and signing out takes them away.
+        let directory = temp_path("user-changed");
+        let client = Arc::new(client_with_cache_in(&directory));
+        // {"iss":"https://auth.example.com","sub":"alice"}
+        let claims = "eyJpc3MiOiJodHRwczovL2F1dGguZXhhbXBsZS5jb20iLCJzdWIiOiJhbGljZSJ9";
+        let token = format!("header.{claims}.signature");
+        block_on(client.set_auth(Some(token))).unwrap();
+        let calls = Arc::new(Calls::default());
+        let subscribed =
+            client.subscribe("messages:list".into(), HashMap::new(), calls.clone());
+        let _subscription = block_on(subscribed).unwrap();
+
+        let mut mutations = vec![];
+        for (messages, expected_call) in [
+            (Some("[]"), "[] None"),
+            (None, "loading"),
+            (Some("[]"), "[] None"),
+        ] {
+            let client = client.clone();
+            mutations.push(std::thread::spawn(move || {
+                block_on(client.mutation_with_optimistic_update(
+                    "messages:send".into(),
+                    HashMap::new(),
+                    Arc::new(SetMessages(messages)),
+                ))
+            }));
+            assert_eq!(next_calls(&calls), [expected_call]);
+        }
+        block_on(client.set_auth(None)).unwrap();
+        assert_eq!(next_calls(&calls), ["loading, user changed"]);
+
+        // The client fails alice's mutations when it next tries to connect.
+        for mutation in mutations {
+            assert!(mutation.join().unwrap().is_err());
+        }
+        std::fs::remove_dir_all(&directory).unwrap();
     }
 
     #[test]
     fn test_subscriber_is_told_when_a_result_is_taken_away() {
         let calls = Calls::default();
-        let mut has_result = false;
+        let mut had_result = false;
         let cached = || QueryState::Result(FunctionResult::Value("secret".into()));
-        for (state, cached_server_ts) in [
+        for (state, cached_server_ts, user_changed) in [
             // Not reported: there's no result to take away yet.
-            (QueryState::Loading, None),
-            (cached(), Some(7)),
-            (QueryState::Loading, None),
+            (QueryState::Loading, None, false),
+            (cached(), Some(7), false),
+            // The server rejects the user's token, and then they sign out.
+            (QueryState::Loading, None, false),
+            (QueryState::Loading, None, true),
         ] {
-            crate::notify_subscriber(&calls, state, cached_server_ts, &mut has_result);
+            crate::notify_subscriber(
+                &calls,
+                state,
+                cached_server_ts,
+                user_changed,
+                &mut had_result,
+            );
         }
-        assert_eq!(*calls.0.lock(), ["\"secret\" Some(7)", "loading"]);
+        assert_eq!(
+            *calls.0.lock(),
+            ["\"secret\" Some(7)", "loading", "loading, user changed"]
+        );
     }
 
-    /// Subscribes to a query on a client that keeps its query cache in
-    /// `directory`. Its deployment can't be reached.
-    fn subscribe_with_cache_in(directory: &Path) -> Result<(), ClientError> {
-        let client = MobileConvexClient::new(
+    /// A client that keeps its query cache in `directory`, for a deployment
+    /// that can't be reached.
+    fn client_with_cache_in(directory: &Path) -> MobileConvexClient {
+        MobileConvexClient::new(
             "http://127.0.0.1:1".into(),
             "test-0.0.0".into(),
             None,
@@ -878,13 +969,13 @@ mod tests {
                 directory: directory.to_str().unwrap().into(),
                 max_bytes: None,
             }),
-        );
+        )
+    }
+
+    fn subscribe_with_cache_in(directory: &Path) -> Result<(), ClientError> {
+        let client = client_with_cache_in(directory);
         let subscriber = Arc::new(Calls::default());
-        futures::executor::block_on(client.subscribe(
-            "messages:list".into(),
-            HashMap::new(),
-            subscriber,
-        ))?;
+        block_on(client.subscribe("messages:list".into(), HashMap::new(), subscriber))?;
         Ok(())
     }
 

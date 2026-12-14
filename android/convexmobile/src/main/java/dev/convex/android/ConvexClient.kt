@@ -146,7 +146,8 @@ open class ConvexClient(
      * [CancellationException].
      *
      * A [Result] failing with [QueryLoading] means the query lost the result emitted before, so
-     * stop showing it, e.g. cached results removed at sign-out.
+     * stop showing it. That happens e.g. when the user signs out, or when an optimistic update sets
+     * the query to loading. The [Flow] goes on and emits the query's next result.
      *
      * The upstream Convex subscription will be canceled if whatever is subscribed to the [Flow]
      * stops listening.
@@ -168,6 +169,7 @@ open class ConvexClient(
             name,
             args?.mapValues { it.value.toJsonElement().toString() } ?: mapOf(),
             object : QuerySubscriber {
+                // Whether the last thing the Flow sent is a result or error, not QueryLoading.
                 @Volatile
                 private var sentResult = false
 
@@ -194,10 +196,12 @@ open class ConvexClient(
                     }
                 }
 
-                override fun onLoading() {
+                override fun onLoading(userChanged: Boolean) {
                     // The Rust client also calls this after a cached result that onUpdate skipped,
-                    // when the Flow has sent nothing to take away.
+                    // when the Flow has sent nothing to take away, and a second time if the user
+                    // changes while the query is loading.
                     if (sentResult) {
+                        sentResult = false
                         trySend(Result.failure(QueryLoading()))
                     }
                 }

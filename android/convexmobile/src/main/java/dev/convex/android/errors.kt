@@ -51,6 +51,7 @@ fun ClientException.toError() = when (this) {
 }
 /**
  * Emitted by a subscription when its query goes back to loading, so the result emitted before must
- * no longer be shown, e.g. cached results removed at sign-out. A later result or error follows.
+ * no longer be shown, e.g. cached results removed at sign-out. The subscription goes on, and emits
+ * the query's next result or error.
  */
 class QueryLoading : Exception("The query is loading")

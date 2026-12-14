@@ -300,6 +300,29 @@ class ConvexClientTest {
         expectThat(observed.last()).isA<QueryLoading>()
     }
 
+    @Test
+    fun `subscribe Flow says once that a result is taken away and continues`() = runTest {
+        val results = mutableListOf<Result<Foo>>()
+
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) {
+            client.subscribe<Foo>(QUERY_NAME, QUERY_ARGS).collect(results::add)
+        }
+        ffiClient.sendSubscriptionData(
+            QUERY_NAME, QUERY_ARGS, Json.encodeToString(Foo(bar = "first"))
+        )
+        // The server rejects the user's token, and then they sign out.
+        ffiClient.sendSubscriptionLoading(QUERY_NAME, QUERY_ARGS)
+        ffiClient.sendSubscriptionLoading(QUERY_NAME, QUERY_ARGS, userChanged = true)
+        ffiClient.sendSubscriptionData(
+            QUERY_NAME, QUERY_ARGS, Json.encodeToString(Foo(bar = "second"))
+        )
+
+        expectThat(results.map { it.getOrNull() }).isEqualTo(
+            listOf(Foo(bar = "first"), null, Foo(bar = "second"))
+        )
+        expectThat(results[1].exceptionOrNull()).isA<QueryLoading>()
+    }
+
     /** A cached result from when the app's [Foo] had another field. */
     private fun sendUndecodableCachedFoo() = ffiClient.sendSubscriptionData(
         QUERY_NAME, QUERY_ARGS, """{"oldField": 1}""", cachedServerTs = 1_767_225_600_000_000_000u

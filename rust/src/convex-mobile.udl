@@ -86,6 +86,6 @@ interface SubscriptionHandle {
 [Trait, WithForeign]
 interface QuerySubscriber {
     void on_update(string value, u64? cached_server_ts);
-    void on_loading();
+    void on_loading(boolean user_changed);
     void on_error(string message, string? value);
 };

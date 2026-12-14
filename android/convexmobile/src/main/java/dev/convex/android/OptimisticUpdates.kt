@@ -67,8 +67,8 @@ class OptimisticLocalStore @PublishedApi internal constructor(
         mapErrors { ffiStore.setQuery(name, encodeArgs(args), jsonApi.encodeToString(value)) }
 
     /**
-     * Optimistically sets the query with the given [name] and [args] to loading. Subscribers don't
-     * receive a value for it until the next result from the server.
+     * Optimistically sets the query with the given [name] and [args] to loading. Its subscribers
+     * receive [QueryLoading], and then the next result, e.g. from the server.
      */
     fun setQueryLoading(name: String, args: Map<String, Any?>? = null) =
         mapErrors { ffiStore.setQuery(name, encodeArgs(args), null) }
