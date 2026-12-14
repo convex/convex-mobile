@@ -101,7 +101,8 @@ fun defaultQueryCacheDirectory(context: Context, deploymentUrl: String): String 
  * @param queryCacheDirectory if set, the latest query results are saved in this directory and shown
  * by subscriptions in later runs until fresh results arrive, including while offline. Use one
  * directory per client, e.g. [defaultQueryCacheDirectory]. The cache holds the results of the user
- * signed in last, and signing out or in as someone else deletes them.
+ * signed in last, and signing out or in as someone else deletes them. While the cache's file can't be
+ * opened, the client works without cached results.
  * @param queryCache the query cache with more settings than [queryCacheDirectory]; overrides it
  */
 open class ConvexClient(

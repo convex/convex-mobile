@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, HashMap},
     panic::{catch_unwind, AssertUnwindSafe},
+    path::Path,
     ptr::NonNull,
     sync::Arc,
 };
@@ -281,12 +282,6 @@ pub struct QueryCacheConfig {
     pub max_bytes: Option<u64>,
 }
 
-/// The query cache in `directory`: one SQLite database file.
-fn open_query_cache(directory: &str) -> anyhow::Result<SqliteQueryCacheStorage> {
-    std::fs::create_dir_all(directory)?;
-    SqliteQueryCacheStorage::open(std::path::Path::new(directory).join("query-cache.sqlite"))
-}
-
 impl MobileConvexClient {
     /// Creates a new [MobileConvexClient].
     ///
@@ -300,7 +295,8 @@ impl MobileConvexClient {
     /// directory and shown by subscriptions in later runs until fresh results
     /// arrive, including while offline. The cache holds the results of the
     /// user signed in last, and signing out or in as someone else deletes
-    /// them.
+    /// them. While the cache's file can't be opened, the client works without
+    /// cached results.
     pub fn new(
         deployment_url: String,
         client_id: String,
@@ -348,15 +344,17 @@ impl MobileConvexClient {
                             builder = builder.with_on_state_change(tx);
                         }
                         if let Some(config) = query_cache {
+                            // The ConvexClient opens the file, and works
+                            // without a cache while it can't.
+                            let storage = SqliteQueryCacheStorage::new(
+                                Path::new(&config.directory).join("query-cache.sqlite"),
+                            )?;
                             let max_bytes = config
                                 .max_bytes
                                 .map_or(DEFAULT_QUERY_CACHE_MAX_BYTES, |max_bytes| {
                                     usize::try_from(max_bytes).unwrap_or(usize::MAX)
                                 });
-                            builder = builder.with_query_cache(
-                                Arc::new(open_query_cache(&config.directory)?),
-                                max_bytes,
-                            );
+                            builder = builder.with_query_cache(Arc::new(storage), max_bytes);
                         }
                         builder.build().await
                     })
@@ -621,6 +619,7 @@ uniffi::include_scaffolding!("convex-mobile");
 mod tests {
     use std::{
         collections::{BTreeMap, HashMap},
+        path::{Path, PathBuf},
         sync::Arc,
     };
 
@@ -632,7 +631,8 @@ mod tests {
 
     use crate::{
         apply_optimistic_update, forward_web_socket_states, parse_json_args, ClientError,
-        MobileOptimisticLocalStore, MobileOptimisticUpdate, WebSocketStateSubscriber,
+        MobileConvexClient, MobileOptimisticLocalStore, MobileOptimisticUpdate, QueryCacheConfig,
+        WebSocketStateSubscriber,
     };
 
     struct StateRecorder(mpsc::UnboundedSender<WebSocketState>);
@@ -865,5 +865,48 @@ mod tests {
             crate::notify_subscriber(&calls, state, cached_server_ts, &mut has_result);
         }
         assert_eq!(*calls.0.lock(), ["\"secret\" Some(7)", "loading"]);
+    }
+
+    /// Subscribes to a query on a client that keeps its query cache in
+    /// `directory`. Its deployment can't be reached.
+    fn subscribe_with_cache_in(directory: &Path) -> Result<(), ClientError> {
+        let client = MobileConvexClient::new(
+            "http://127.0.0.1:1".into(),
+            "test-0.0.0".into(),
+            None,
+            Some(QueryCacheConfig {
+                directory: directory.to_str().unwrap().into(),
+                max_bytes: None,
+            }),
+        );
+        let subscriber = Arc::new(Calls::default());
+        futures::executor::block_on(client.subscribe(
+            "messages:list".into(),
+            HashMap::new(),
+            subscriber,
+        ))?;
+        Ok(())
+    }
+
+    #[test]
+    fn test_client_works_when_the_cache_directory_cannot_be_created() {
+        // A file has the directory's name.
+        let directory = temp_path("not-a-directory");
+        std::fs::write(&directory, "").unwrap();
+        subscribe_with_cache_in(&directory).unwrap();
+        std::fs::remove_file(&directory).unwrap();
+    }
+
+    #[test]
+    fn test_client_works_when_the_cache_file_is_not_a_database() {
+        let directory = temp_path("not-a-database");
+        std::fs::create_dir_all(&directory).unwrap();
+        std::fs::write(directory.join("query-cache.sqlite"), [0xff; 4096]).unwrap();
+        subscribe_with_cache_in(&directory).unwrap();
+        std::fs::remove_dir_all(&directory).unwrap();
+    }
+
+    fn temp_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("convex-mobile-test-{name}-{}", std::process::id()))
     }
 }
