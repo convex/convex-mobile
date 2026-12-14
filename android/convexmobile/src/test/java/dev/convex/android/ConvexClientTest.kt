@@ -1,14 +1,19 @@
 package dev.convex.android
 
 import android.content.Context
+import android.content.ContextWrapper
 import dev.convex.android.testing.CallKey
 import dev.convex.android.testing.FakeFfiClient
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
+import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.Serializable
@@ -535,6 +540,125 @@ class ConvexClientTest {
         runCurrent()
         expectThat(callbacksSet).isEqualTo(1)
     }
+
+    private fun TestScope.createAuthClient(
+        ffiClient: MobileConvexClientInterface,
+        authProvider: AuthProvider<String>
+    ) = ConvexClientWithAuth("foo://bar", authProvider, coroutineScope = this) { _, _, _ ->
+        ffiClient
+    }
+
+    @Test
+    fun `a token pushed during a refresh doesn't undo a logout`() = runTest {
+        val rustClient = RefreshingFfiClient(this)
+        val authClient = createAuthClient(rustClient, PushingAuthProvider())
+        assertTrue(authClient.loginFromCache().isSuccess)
+        advanceUntilIdle()
+        rustClient.refreshToken()
+        advanceTimeBy(40)
+
+        assertTrue(authClient.logout(ContextWrapper(null)).isSuccess)
+        advanceUntilIdle()
+
+        expectThat(rustClient.provider).isNull()
+        assertTrue(authClient.authState.value is AuthState.Unauthenticated)
+    }
+
+    @Test
+    fun `a token pushed during a refresh doesn't undo a later login`() = runTest {
+        val rustClient = RefreshingFfiClient(this)
+        val authClient = createAuthClient(rustClient, PushingAuthProvider())
+        assertTrue(authClient.loginFromCache().isSuccess)
+        advanceUntilIdle()
+
+        // The second login is installed 30 ms after the refresh for the first one starts.
+        val secondLogin = async { authClient.loginFromCache() }
+        advanceTimeBy(20)
+        rustClient.refreshToken()
+        assertTrue(secondLogin.await().isSuccess)
+        advanceUntilIdle()
+
+        expectThat(rustClient.provider!!.fetchToken(forceRefresh = false)).isEqualTo("token 2")
+    }
+
+    @Test
+    fun `tokens pushed by a replaced login are ignored`() = runTest {
+        val authProvider = CallbackAuthProvider()
+        val authClient = createAuthClient(ffiClient, authProvider)
+        authProvider.nextUser = "alice"
+        assertTrue(authClient.loginFromCache().isSuccess)
+        assertTrue(authClient.logout(ContextWrapper(null)).isSuccess)
+        authProvider.nextUser = "bob"
+        assertTrue(authClient.loginFromCache().isSuccess)
+        val bobsProvider = ffiClient.receivedAuthProvider
+
+        // A refresh of Alice's token ends, and then another one says that her session is over.
+        authProvider.callbacks[0]("alice's new token")
+        authProvider.callbacks[0](null)
+        advanceUntilIdle()
+
+        assertSame(bobsProvider, ffiClient.receivedAuthProvider)
+        expectThat(bobsProvider!!.fetchToken(forceRefresh = false)).isEqualTo("bob's token")
+        expectThat(authClient.authState.value)
+            .isA<AuthState.Authenticated<String>>()
+            .get(AuthState.Authenticated<String>::userInfo)
+            .isEqualTo("bob")
+    }
+
+    @Test
+    fun `a login that fails with a null token signs out`() = runTest {
+        val authProvider = CallbackAuthProvider()
+        val authClient = createAuthClient(ffiClient, authProvider)
+        authProvider.nextUser = "alice"
+        assertTrue(authClient.loginFromCache().isSuccess)
+
+        // The app calls loginFromCache again, e.g. when it returns to the foreground.
+        authProvider.nextUser = null
+        assertTrue(authClient.loginFromCache().isFailure)
+        advanceUntilIdle()
+
+        expectThat(ffiClient.receivedAuthProvider).isNull()
+        assertTrue(authClient.authState.value is AuthState.Unauthenticated)
+    }
+
+    @Test
+    fun `setting the callback doesn't wait for a running refresh`() = runTest {
+        val rustClient = RefreshingFfiClient(this)
+        val authClient = createAuthClient(rustClient, PushingAuthProvider())
+        assertTrue(authClient.loginFromCache().isSuccess)
+        advanceUntilIdle()
+        rustClient.refreshToken()
+        advanceTimeBy(20)
+
+        // The Rust client's `setAuthCallback` calls this, and returns once it has a token.
+        val token = async { rustClient.provider!!.fetchToken(forceRefresh = false) }
+        runCurrent()
+        assertTrue(token.isCompleted)
+        expectThat(token.await()).isEqualTo("token 1")
+    }
+}
+
+/**
+ * Sets the auth callback like the Rust client: it drops a token refresh that is running, which makes
+ * UniFFI cancel the refresh's coroutine, and returns once the query cache is saved, here after 10 ms.
+ */
+private class RefreshingFfiClient(
+    private val scope: CoroutineScope,
+    private val ffiClient: FakeFfiClient = FakeFfiClient()
+) : MobileConvexClientInterface by ffiClient {
+    private var refresh: Job? = null
+    val provider get() = ffiClient.receivedAuthProvider
+
+    /** Starts refreshing the token, as the Rust client does each time it reconnects. */
+    fun refreshToken() {
+        refresh = scope.launch { provider!!.fetchToken(forceRefresh = true) }
+    }
+
+    override suspend fun setAuthCallback(provider: AuthTokenProvider?) {
+        ffiClient.setAuthCallback(provider)
+        refresh?.cancel()
+        delay(10)
+    }
 }
 
 @Serializable
@@ -563,7 +687,10 @@ private class UnitTestAuthProvider : AuthProvider<UnitTestCredentials> {
     override fun extractIdToken(authResult: UnitTestCredentials): String = "token"
 }
 
-/** Passes its new token to `onIdToken` in `loginFromCache`, 50 ms before it returns it. */
+/**
+ * Passes its new token to `onIdToken` in `loginFromCache`, 50 ms before it returns it. Its `logout`
+ * takes 10 ms.
+ */
 private class PushingAuthProvider : AuthProvider<String> {
     private var logins = 0
 
@@ -578,7 +705,34 @@ private class PushingAuthProvider : AuthProvider<String> {
         return Result.success(token)
     }
 
-    override suspend fun logout(context: Context): Result<Void?> = Result.success(null)
+    override suspend fun logout(context: Context): Result<Void?> {
+        delay(10)
+        return Result.success(null)
+    }
 
     override fun extractIdToken(authResult: String): String = authResult
+}
+
+/**
+ * Keeps the `onIdToken` callback of every login, so a test can call the callback of an earlier one.
+ * Logs [nextUser] in, or fails and passes null to `onIdToken` if that is null.
+ */
+private class CallbackAuthProvider : AuthProvider<String> {
+    val callbacks = mutableListOf<(String?) -> Unit>()
+    var nextUser: String? = null
+
+    override suspend fun login(context: Context, onIdToken: (String?) -> Unit): Result<String> =
+        loginFromCache(onIdToken)
+
+    override suspend fun loginFromCache(onIdToken: (String?) -> Unit): Result<String> {
+        callbacks += onIdToken
+        return nextUser?.let { Result.success(it) } ?: run {
+            onIdToken(null)
+            Result.failure(IllegalStateException("session revoked"))
+        }
+    }
+
+    override suspend fun logout(context: Context): Result<Void?> = Result.success(null)
+
+    override fun extractIdToken(authResult: String): String = "$authResult's token"
 }
