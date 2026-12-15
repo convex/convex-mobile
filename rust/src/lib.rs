@@ -280,7 +280,42 @@ struct MobileConvexClient {
     web_socket_state_subscriber: Option<Arc<dyn WebSocketStateSubscriber>>,
     query_cache: Option<QueryCacheConfig>,
     client: OnceCell<ConvexClient>,
-    rt: tokio::runtime::Runtime,
+    rt: ClientRuntime,
+}
+
+/// The [tokio::runtime::Runtime] of a [MobileConvexClient], which can be
+/// dropped on one of its own threads.
+///
+/// Swift frees a client on whichever thread releases its last reference. That
+/// can be a thread of this runtime: the Rust client calls and drops auth
+/// callbacks there, and the Swift auth callback holds the Swift client.
+/// Dropping a runtime there normally panics, since it would block until the
+/// runtime's threads stop.
+struct ClientRuntime(Option<tokio::runtime::Runtime>);
+
+impl std::ops::Deref for ClientRuntime {
+    type Target = tokio::runtime::Runtime;
+
+    fn deref(&self) -> &tokio::runtime::Runtime {
+        self.0
+            .as_ref()
+            .expect("the runtime is taken only when it's dropped")
+    }
+}
+
+impl Drop for ClientRuntime {
+    fn drop(&mut self) {
+        let Some(runtime) = self.0.take() else {
+            return;
+        };
+        // On a runtime thread, `shutdown_background` stops the runtime without
+        // waiting for its tasks. Elsewhere the runtime is dropped as before,
+        // which waits for tasks on its blocking threads, such as a query cache
+        // save, to finish.
+        if tokio::runtime::Handle::try_current().is_ok() {
+            runtime.shutdown_background();
+        }
+    }
 }
 
 /// Where a [MobileConvexClient] caches query results across runs.
@@ -324,7 +359,7 @@ impl MobileConvexClient {
             web_socket_state_subscriber,
             query_cache,
             client: OnceCell::new(),
-            rt,
+            rt: ClientRuntime(Some(rt)),
         }
     }
 
@@ -999,5 +1034,27 @@ mod tests {
 
     fn temp_path(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("convex-mobile-test-{name}-{}", std::process::id()))
+    }
+
+    /// Swift frees a client on the thread that releases its last reference.
+    /// That can be one of the client's own runtime threads, when the Rust
+    /// client drops an auth callback that holds the Swift client.
+    #[test]
+    fn test_client_can_be_freed_on_one_of_its_runtime_threads() {
+        let client = Arc::new(MobileConvexClient::new(
+            "https://example.convex.cloud".into(),
+            "test".into(),
+            None,
+            None,
+        ));
+        let runtime = client.rt.handle().clone();
+        let (freed_sender, freed) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
+            drop(client);
+            let _ = freed_sender.send(());
+        });
+        freed
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("freeing the client on its runtime panicked");
     }
 }
