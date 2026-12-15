@@ -8,7 +8,8 @@ uniffi = { version = "0.28", features = ["cli"] }
 tokio = { version = "1", features = ["full"] }
 android_logger = { version = "0.14.1" }
 log = { version = "0.4.21" }
-convex = { version = "0.11.1", default-features = false, features = ["rustls-tls-webpki-roots"] }
+# TODO: drop `path` once the next convex release (optimistic updates, query cache) is published.
+convex = { version = "0.11.1", path = "../../convex-rs", default-features = false, features = ["rustls-tls-webpki-roots", "sqlite"] }
 async-trait = "0.1"
 anyhow = { version = "1.0.86" }
 thiserror = { version = "1.0.61" }
@@ -36,6 +37,8 @@ maplit = { version = "1" }
 uniffi = { version = "0.28", features = [ "build" ]}
 
 [target.'cfg(target_os = "android")'.dependencies]
+# The NDK has no SQLite to link, so Android compiles it in.
+convex = { version = "0.11.1", path = "../../convex-rs", default-features = false, features = ["sqlite-bundled"] }
 tracing-android = "0.2"
 android_logger = "0.14"
 

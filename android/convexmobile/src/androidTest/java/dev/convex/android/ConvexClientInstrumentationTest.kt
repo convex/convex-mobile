@@ -7,16 +7,21 @@
 
 package dev.convex.android
 
+import android.content.Context
+import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.take
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.UseSerializers
@@ -27,6 +32,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
+import java.io.File
 
 private const val DEPLOYMENT_URL = "https://curious-lynx-309.convex.cloud"
 
@@ -147,6 +153,38 @@ class ConvexClientInstrumentationTest {
         // Every observed state is a strictly growing prefix of the final list.
         receivedA.zipWithNext().forEach { (a, b) -> assertTrue(b.size > a.size) }
         receivedA.forEach { assertEquals(all.take(it.size), it) }
+    }
+
+    @Test
+    fun cached_results_are_shown_by_the_next_client() = runBlocking {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val directory = defaultQueryCacheDirectory(context, DEPLOYMENT_URL)
+        File(directory).deleteRecursively()
+        val messages = listOf(Message(author = "Cache", body = "Test 123"))
+
+        val firstClient = ConvexClient(DEPLOYMENT_URL, queryCacheDirectory = directory)
+        firstClient.mutation<Unit?>(
+            "messages:send",
+            mapOf("author" to "Cache", "body" to "Test 123")
+        )
+        assertEquals(
+            messages,
+            firstClient.subscribe<List<Message>>("messages:list").first().getOrThrow()
+        )
+        // The client saves in the background, at most every 500 ms.
+        val file = File(directory, "query-cache.sqlite")
+        withTimeout(5000) {
+            while (!file.readText(Charsets.ISO_8859_1).contains("Test 123")) delay(50)
+        }
+
+        val nextClient = ConvexClient(DEPLOYMENT_URL, queryCacheDirectory = directory)
+        val updates = nextClient.subscribeWithCacheInfo<List<Message>>("messages:list")
+            .map { it.getOrThrow() }
+            .take(2)
+            .toList()
+        assertEquals(listOf(messages, messages), updates.map { it.value })
+        // The server's result follows the cached one, though it's the same.
+        assertEquals(listOf(true, false), updates.map { it.isCached })
     }
 
     @Test

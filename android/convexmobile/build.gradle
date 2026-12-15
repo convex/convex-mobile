@@ -41,6 +41,11 @@ android {
     kotlinOptions {
         jvmTarget = '1.8'
     }
+    testOptions {
+        // android.util.Log, which ConvexClient calls when it can't decode a result, throws in JVM
+        // tests otherwise.
+        unitTests.returnDefaultValues = true
+    }
     publishing {
         multipleVariants {
             allVariants()
