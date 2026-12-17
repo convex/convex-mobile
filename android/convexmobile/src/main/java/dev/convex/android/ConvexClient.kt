@@ -2,6 +2,7 @@ package dev.convex.android
 
 import android.content.Context
 import android.util.Log
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -222,6 +223,13 @@ class ConvexClientWithAuth<T>(
     ffiClientFactory: (deploymentUrl: String, clientId: String, webSocketSocketStateSubscriber: WebSocketStateSubscriber?) -> MobileConvexClientInterface = ::MobileConvexClient
 ) : ConvexClient(deploymentUrl, ffiClientFactory) {
     private val _authState = MutableStateFlow<AuthState<T>>(AuthState.Unauthenticated())
+    private val loginCount = AtomicInteger()
+
+    // Held while authBridge, ffiClient's callback and _authState change, so that they can't end up
+    // belonging to different users.
+    private val authMutex = Mutex()
+
+    @Volatile
     private var authBridge: AuthTokenProviderBridge? = null
 
     /**
@@ -265,9 +273,11 @@ class ConvexClientWithAuth<T>(
     suspend fun logout(context: Context): Result<Void?> {
         val result = authProvider.logout(context)
         if (result.isSuccess) {
-            authBridge = null
-            ffiClient.setAuthCallback(null)
-            _authState.emit(AuthState.Unauthenticated())
+            authMutex.withLock {
+                authBridge = null
+                ffiClient.setAuthCallback(null)
+                _authState.emit(AuthState.Unauthenticated())
+            }
         }
         return result
     }
@@ -276,20 +286,24 @@ class ConvexClientWithAuth<T>(
         strategy: suspend (onIdToken: (String?) -> Unit) -> Result<T>
     ): Result<T> {
         _authState.emit(AuthState.AuthLoading())
-        val idTokenHandler = onIdTokenHandler()
+        val loginNumber = loginCount.incrementAndGet()
+        val idTokenHandler = onIdTokenHandler(loginNumber)
         val result = strategy(idTokenHandler)
         return result.onSuccess { authData ->
             val token = authProvider.extractIdToken(authData)
             val bridge = AuthTokenProviderBridge(
+                loginNumber = loginNumber,
                 initialToken = token,
                 getValidToken = {
                     authProvider.loginFromCache(idTokenHandler).getOrNull()
                         ?.let { authProvider.extractIdToken(it) }
                 }
             )
-            authBridge = bridge
-            ffiClient.setAuthCallback(bridge)
-            _authState.emit(AuthState.Authenticated(authData))
+            authMutex.withLock {
+                authBridge = bridge
+                ffiClient.setAuthCallback(bridge)
+                _authState.emit(AuthState.Authenticated(authData))
+            }
         }.onFailure { _authState.emit(AuthState.Unauthenticated()) }
     }
 
@@ -298,17 +312,30 @@ class ConvexClientWithAuth<T>(
      *
      * This handler is passed to the auth provider during login and should be called
      * whenever a fresh token is available or when the session becomes invalid.
+     *
+     * Ignores a token from a login that was replaced: Alice's refresh can finish after Bob has
+     * logged in. A token from a later login that failed still applies, because a provider that
+     * keeps only its newest handler uses that one for the user who is still logged in.
      */
-    private fun onIdTokenHandler(): (String?) -> Unit = { token ->
+    private fun onIdTokenHandler(loginNumber: Int): (String?) -> Unit = { token ->
         coroutineScope.launch {
             try {
                 if (token != null) {
-                    authBridge?.updateToken(token)
-                    authBridge?.let { ffiClient.setAuthCallback(it) }
-                } else {
-                    authBridge = null
-                    ffiClient.setAuthCallback(null)
-                    _authState.emit(AuthState.Unauthenticated())
+                    // Doesn't hold authMutex, because it can wait for a token refresh and a logout
+                    // must not.
+                    authBridge?.takeIf { it.loginNumber <= loginNumber }?.updateToken(token)
+                }
+                authMutex.withLock {
+                    val bridge = authBridge
+                    when {
+                        bridge != null && bridge.loginNumber > loginNumber -> {}
+                        token != null -> bridge?.let { ffiClient.setAuthCallback(it) }
+                        else -> {
+                            authBridge = null
+                            ffiClient.setAuthCallback(null)
+                            _authState.emit(AuthState.Unauthenticated())
+                        }
+                    }
                 }
             } catch (e: Exception) {
                 Log.e("ConvexClientWithAuth", "Error handling token refresh", e)
@@ -328,6 +355,7 @@ class ConvexClientWithAuth<T>(
      * client then fetches again.
      */
     private inner class AuthTokenProviderBridge(
+        val loginNumber: Int,
         initialToken: String?,
         private val getValidToken: suspend () -> String?
     ) : AuthTokenProvider {
@@ -382,7 +410,8 @@ interface AuthProvider<T> {
      * @param context typically an Activity which can be used to launch login UI
      * @param onIdToken a callback to invoke with a fresh JWT ID token. The auth provider should
      *   store this callback and invoke it whenever a new token is available (e.g., on token refresh).
-     *   Call with `null` if the session becomes invalid (e.g., token refresh fails).
+     *   Call with `null` if the session becomes invalid (e.g., token refresh fails). Each login
+     *   passes a new callback, and once a login has succeeded, calls to earlier ones are ignored.
      * @return a [Result] containing [T] upon successful login
      */
     suspend fun login(context: Context, onIdToken: (String?) -> Unit): Result<T>
@@ -392,7 +421,8 @@ interface AuthProvider<T> {
      *
      * @param onIdToken a callback to invoke with a fresh JWT ID token. The auth provider should
      *   store this callback and invoke it whenever a new token is available (e.g., on token refresh).
-     *   Call with `null` if the session becomes invalid (e.g., token refresh fails).
+     *   Call with `null` if the session becomes invalid (e.g., token refresh fails). Each login
+     *   passes a new callback, and once a login has succeeded, calls to earlier ones are ignored.
      * @throws NotImplementedError if this provider doesn't support [loginFromCache]
      * @return a [Result] containing [T] upon successful re-auth
      */
