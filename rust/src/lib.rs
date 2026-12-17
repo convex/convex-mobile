@@ -89,6 +89,31 @@ pub fn init_convex_logging() {
     });
 }
 
+/// A [tokio::runtime::Runtime] that can be dropped on one of its own threads,
+/// where dropping a plain one panics. An app does that by releasing its client
+/// inside a callback.
+struct ClientRuntime(Option<tokio::runtime::Runtime>);
+
+impl std::ops::Deref for ClientRuntime {
+    type Target = tokio::runtime::Runtime;
+
+    fn deref(&self) -> &tokio::runtime::Runtime {
+        self.0
+            .as_ref()
+            .expect("the runtime is only taken when it's dropped")
+    }
+}
+
+impl Drop for ClientRuntime {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                runtime.shutdown_background();
+            }
+        }
+    }
+}
+
 /// A wrapper around a [ConvexClient] and a [tokio::runtime::Runtime] used to
 /// asynchronously call Convex functions.
 ///
@@ -100,7 +125,7 @@ struct MobileConvexClient {
     client_id: String,
     web_socket_state_subscriber: Option<Arc<dyn WebSocketStateSubscriber>>,
     client: OnceCell<ConvexClient>,
-    rt: tokio::runtime::Runtime,
+    rt: ClientRuntime,
 }
 
 impl MobileConvexClient {
@@ -125,7 +150,7 @@ impl MobileConvexClient {
             client_id,
             web_socket_state_subscriber,
             client: OnceCell::new(),
-            rt,
+            rt: ClientRuntime(Some(rt)),
         }
     }
 
@@ -403,7 +428,9 @@ mod tests {
     use maplit::btreemap;
     use tokio::sync::mpsc;
 
-    use crate::{forward_web_socket_states, parse_json_args, WebSocketStateSubscriber};
+    use crate::{
+        forward_web_socket_states, parse_json_args, MobileConvexClient, WebSocketStateSubscriber,
+    };
 
     struct StateRecorder(mpsc::UnboundedSender<WebSocketState>);
 
@@ -411,6 +438,24 @@ mod tests {
         fn on_state_change(&self, state: WebSocketState) {
             let _ = self.0.send(state);
         }
+    }
+
+    #[test]
+    fn test_client_can_be_freed_on_one_of_its_runtime_threads() {
+        let client = Arc::new(MobileConvexClient::new(
+            "https://example.convex.cloud".into(),
+            "test".into(),
+            None,
+        ));
+        let runtime = client.rt.handle().clone();
+        let (freed_sender, freed) = std::sync::mpsc::channel();
+        runtime.spawn(async move {
+            drop(client);
+            let _ = freed_sender.send(());
+        });
+        freed
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("freeing the client on its runtime panicked");
     }
 
     #[test]
