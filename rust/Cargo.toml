@@ -31,6 +31,7 @@ max_level_warn = ["tracing/max_level_warn"]
 
 [dev-dependencies]
 maplit = { version = "1" }
+tokio-tungstenite = { version = "0.28" }
 
 [build-dependencies]
 uniffi = { version = "0.28", features = [ "build" ]}
